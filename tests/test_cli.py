@@ -152,6 +152,22 @@ def test_sync_tree_tar_failure(monkeypatch):
         cli.sync_tree("/src", "worker-c", "/ws/job")
 
 
+def test_sync_tree_tar_sets_copyfile_disable(monkeypatch):
+    seen = {}
+
+    def fake(cmd, **kwargs):
+        if isinstance(cmd, str) and cmd.startswith("tar"):
+            seen.update(kwargs)
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if isinstance(cmd, list) and cmd[0] == "ssh":
+            return SimpleNamespace(returncode=1 if "command -v rsync" in str(cmd) else 0)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(runner_mod.subprocess, "run", fake)
+    assert cli.sync_tree("/src", "worker-c", "/ws/job") == "tar stream"
+    assert seen["env"]["COPYFILE_DISABLE"] == "1"
+
+
 def test_run_cache_hit_returns_cached_result():
     client = FakeClient([(202, {"id": "bld-1", "cache_hit": True, "exit_code": 0,
                                 "state": "done", "logs": "51 passed"})])

@@ -20,7 +20,7 @@ env file on the hub).
 
 ```sh
 # 1. install the CLI + MCP bridge (pick one)
-uv tool install "git+https://github.com/miomao656/dispatch@v2.0.1"
+uv tool install "git+https://github.com/miomao656/dispatch@v2.0.2"
 # or from a checkout:  ./bootstrap.sh client
 
 # 2. point it at the hub
@@ -82,7 +82,7 @@ Restart a harness session after changing its MCP config; sessions started before
 
 | check | expected |
 |---|---|
-| `curl -s $DISPATCH_URL/healthz` | `{"ok": true, "version": "2.0.1"}` |
+| `curl -s $DISPATCH_URL/healthz` | `{"ok": true, "version": "2.0.2"}` |
 | `dispatch hosts` | live workers `ready`; a stopped worker is `stale` (not eligible for placement) |
 | first job | `exit=0 state=done`, log printed, `cache_hit=False` |
 | second identical job | `cache_hit=True` and near-instant |

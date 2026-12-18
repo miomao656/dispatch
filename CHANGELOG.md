@@ -4,6 +4,13 @@ All notable user-visible changes are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and releases use
 [Semantic Versioning](https://semver.org/).
 
+## [2.0.2] — 2026-12-18
+
+### Fixed
+
+- The tar fallback used when syncing a workspace from macOS now sets `COPYFILE_DISABLE=1`, preventing extended
+  attributes from becoming AppleDouble `._*` files on Linux workers (which could pollute test fixtures and counts).
+
 ## [2.0.1] — 2026-12-18
 
 ### Fixed

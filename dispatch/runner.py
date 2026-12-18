@@ -73,7 +73,9 @@ def sync_tree(src, host, workspace):
         shlex.quote(src.rstrip("/")),
         " ".join("--exclude=%s" % name for name in EXCLUDES),
         shlex.quote(host), shlex.quote("tar --no-same-owner -xf - -C " + workspace))
-    done = subprocess.run(stream, shell=True, capture_output=True, text=True)
+    env = os.environ.copy()
+    env["COPYFILE_DISABLE"] = "1"       # macOS tar: do not turn xattrs into ._ AppleDouble files
+    done = subprocess.run(stream, shell=True, capture_output=True, text=True, env=env)
     if done.returncode != 0:
         raise RuntimeError("tar sync failed: " + done.stderr[-400:])
     return "tar stream"
