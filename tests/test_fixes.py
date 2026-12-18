@@ -8,7 +8,7 @@ import pytest
 from dispatch.server import Manager
 from dispatch.store import Store
 
-SPEC = {"repo": "kb-mcp", "cmd": ["pytest", "-q"], "image": "python:3.14-slim",
+SPEC = {"repo": "my-app", "cmd": ["pytest", "-q"], "image": "python:3.14-slim",
         "needs": ["linux"], "tree_id": "fixes"}
 
 

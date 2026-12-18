@@ -104,7 +104,7 @@ MCP
   cat <<NEXT
 Next:
   dispatch hosts                       # is the control plane reachable?
-  dispatch run --repo ~/projects/kb-mcp --image python:3.14-slim -- 'python3 -m pytest -q'
+  dispatch run --repo ~/projects/my-app --image python:3.14-slim -- 'python3 -m pytest -q'
 MCP config for a harness (DSH/pi/opencode):
   { "dispatch": { "command": "$HOME/.local/bin/dispatch-mcp" } }
 NEXT

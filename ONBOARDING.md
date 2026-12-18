@@ -32,7 +32,7 @@ export DISPATCH_TOKEN=<client-token>          # the CLI also accepts --url/--tok
 dispatch hosts                                # live workers say "ready"; stale means no recent heartbeat
 
 # 4. run your first job
-dispatch run --repo ~/projects/kb-mcp --image python:3.14-slim -- 'python3 -m pytest -q'
+dispatch run --repo ~/projects/my-app --image python:3.14-slim -- 'python3 -m pytest -q'
 
 # 5. read a past job
 dispatch jobs

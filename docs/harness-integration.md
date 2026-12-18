@@ -1,5 +1,8 @@
 # Wiring `dispatch` into coding harnesses
 
+For a prioritised review of current MCP/session friction and proposed simplifications, see
+[harness-ux-research.md](harness-ux-research.md).
+
 One MCP server, many clients. Every harness launches the same stdio bridge, which reads one env file and talks to
 the control plane over HTTP:
 
@@ -54,7 +57,7 @@ tool names do not appear.
 
 ```sh
 pi mcp add dispatch -- ~/.local/bin/dispatch-mcp
-pi mcp list          # dispatch: connected, 5 tools
+pi mcp list          # dispatch: connected, 8 tools
 ```
 
 Stored in `~/.pi/agent/mcp.json` (global; `-l` for a project). Tools appear as `dispatch_submit`, `dispatch_status`,
@@ -125,5 +128,6 @@ In practice, if a harness reports **`MCP connection closed`** or still exposes a
 - **pi**: the bridge is launched per session; `pi mcp list` is enough to verify the fresh bridge.
 
 Verification after any bridge restart: `mcp__dispatch__hosts` (DSH) or `dispatch_hosts` (`pi mcp list` tools)
-should return the three ready hosts, and a submit with `artifacts: ["junit.xml"]` should return `artifacts` +
-`test_summary` in the job payload (and no internal `_placement` field).
+should return the live ready hosts (stale workers are shown as `stale`), and a submit with
+`artifacts: ["junit.xml"]` should return `artifacts` + `test_summary` in the job payload (and no internal
+`_placement` field).

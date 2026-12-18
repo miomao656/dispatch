@@ -155,12 +155,12 @@ def test_decide_live_pinned_busy_host_queues():
 
 def test_repo_busy_and_pick_host_skips_busy_repo():
     jobs = [{"state": "running", "host": "worker-c", "repo": "engine"},
-            {"state": "done", "host": "worker-c", "repo": "kb-mcp"}]
+            {"state": "done", "host": "worker-c", "repo": "my-app"}]
     assert scheduler.repo_busy(jobs, "worker-c") == {"engine"}
     hosts = [host("worker-c")]
     spec = {"needs": ["linux"], "repo": "engine"}
     assert scheduler.pick_host(hosts, spec, {}, 1000, 30, {"worker-c": {"engine"}}) is None
-    assert scheduler.pick_host(hosts, spec, {}, 1000, 30, {"worker-c": {"kb-mcp"}})["name"] == "worker-c"
+    assert scheduler.pick_host(hosts, spec, {}, 1000, 30, {"worker-c": {"my-app"}})["name"] == "worker-c"
     got = scheduler.decide({"needs": ["linux"], "repo": "engine"}, hosts, {}, 1000, 30,
                            "/ws", "bld-1", {"worker-c": {"engine"}})
     assert got == {"where": "local"}

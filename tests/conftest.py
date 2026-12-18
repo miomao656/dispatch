@@ -72,7 +72,7 @@ def host(http_call):
 @pytest.fixture
 def job(http_call, host):
     status, body = http_call("POST", "/v1/jobs",
-                             {"repo": "kb-mcp", "cmd": ["pytest", "-q"],
+                             {"repo": "my-app", "cmd": ["pytest", "-q"],
                               "image": "python:3.14-slim", "needs": ["linux"],
                               "tree_id": "abc123"})
     assert status == 202

@@ -14,7 +14,7 @@ from dispatch import mcp
 from dispatch.server import Manager, make_server
 from dispatch.store import Store
 
-SPEC = {"repo": "kb-mcp", "cmd": ["pytest", "-q"], "image": "python:3.14-slim",
+SPEC = {"repo": "my-app", "cmd": ["pytest", "-q"], "image": "python:3.14-slim",
         "needs": ["linux"], "tree_id": "abc123"}
 
 
