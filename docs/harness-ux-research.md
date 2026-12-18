@@ -1,5 +1,15 @@
 # Harness interaction research — simpler agent and session usage
 
+**2026-12-18 status (2.1.0):** the pre-2.0 findings below are historical. P0 items 1–4 were implemented
+in 2.0.0; the remaining MCP/session friction was reassessed and implemented in 2.1.0 — dual-era MCP
+`2026-07-28` support, compact blocking summaries, `wait_seconds`, server-side job filters, `repo_path`
+identity, placement/cancellable/queued hints, MCP `isError` for failed calls, and dynamic `images()`/`hosts()`
+guidance (no hard-coded image list). Still deferred: a `dispatch harness setup` command, full
+single-source generation of skill/instruction text, explicit progress notifications, and a DSH tool-catalog
+refresh helper. New regression coverage lives in `tests/test_mcp_ux.py`.
+
+The original note from before 2.0:
+
 This research note originally described the pre-2.0 MCP surface. **P0 items 1–4 and the dashboard
 local-OS/favicon polish were implemented and released in 2.0.0**; the remaining P1/P2 items are future work.
 

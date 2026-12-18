@@ -34,7 +34,7 @@ Install one role from a checkout (idempotent and env-driven):
 Or install the client package:
 
 ```bash
-uv tool install "git+https://github.com/miomao656/dispatch@v2.0.2"
+uv tool install "git+https://github.com/miomao656/dispatch@v2.1.0"
 ```
 
 `bootstrap.sh client` writes `~/.local/bin/dispatch` and `dispatch-mcp` wrappers that source
@@ -97,10 +97,16 @@ MCP tools are `validate`, `explain`, `submit`, `status`, `jobs`, `logs`, `cancel
 
 1. `validate(repo_path)` — uses `.dispatch/build.json` schema 2, legacy `.dispatch.toml`, built-in adapters, or
    auto-detection; defaults to `where=remote`, `wait=false`, `timeout=1800`, `needs=["linux"]`.
-2. `status(job_id)` returns a compact summary until `done`, `failed` or `cancelled`; use `jobs(limit=..., repo=...,
-   state=..., host=...)` to recover a job id after context loss, and `logs(job_id, tail=...)` to read output.
+2. `status(job_id)` returns a compact summary with `placement`, `terminal`, `cancellable` and a `next`
+   hint; use `jobs(limit=..., repo=..., repo_path=..., state=..., host=..., since=...)` to recover a job id
+   after context loss, and `logs(job_id, tail=...)` to read output.
 3. For a custom command or image, use `submit(repo_path, cmd, image, ...)`; `image` may be omitted/`auto`.
-   Both `validate` and `submit` default to `wait=false`; pass `wait=true` for a blocking final result on short jobs.
+   Both `validate` and `submit` default to `wait=false`; pass `wait=true` for a compact final summary on short
+   jobs and optionally `wait_seconds` to bound the block. Blocking responses do not inline logs; use `logs`.
+
+The stdio bridge supports both modern MCP (`2026-07-28`: `server/discover`, stateless `_meta`, `resultType`) and
+legacy `initialize` clients through `2025-06-18`. Failed tool calls set MCP `isError` in addition to their JSON
+status payload. Job summaries carry `repo_path` so two checkouts with the same basename are distinguishable.
 
 `explain(repo_path)` shows the resolved plan without submitting. `hosts` shows ready, draining and stale workers;
 `images` lists built-in image defaults. The MCP server instructions and `build-validation` skill tell agents to

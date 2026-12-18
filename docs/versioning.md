@@ -19,6 +19,11 @@ The following are public interfaces. Backward-incompatible changes require a new
 `status` returns a compact summary without logs (use `logs`), and the unused `submit.repo` argument was removed.
 The HTTP `/v1/*` and CLI contracts are unchanged; see [CHANGELOG.md](../CHANGELOG.md).
 
+2.1.0 adds dual-era MCP `2026-07-28` support (legacy `initialize` remains), compact blocking summaries with
+optional `wait_seconds`, `repo_path` in job metadata/filters, server-side `jobs` filtering/`limit`/`total_matching`,
+additional job-summary hints, and MCP `isError` on failed calls. These are additive except that blocking MCP
+responses no longer inline `logs`; use `logs(job_id, tail=...)`.
+
 ## Not part of the compatibility promise
 
 - Internal Python modules/functions not exported by the CLI, HTTP API or MCP bridge.

@@ -1,14 +1,22 @@
 """Minimal MCP (stdio, newline-delimited JSON-RPC) bridge to the manager API."""
 import json
+import math
 import os
 import sys
+from urllib.parse import urlencode
 
 from . import __version__
 from . import profile as profiles
 from . import runner as job_runner
 from .cli import http_json
 
-PROTOCOL = "2024-11-05"
+PROTOCOL = "2026-07-28"
+LEGACY_PROTOCOL = "2025-06-18"
+LEGACY = ("2025-06-18", "2025-03-26", "2024-11-05")
+SUPPORTED = (PROTOCOL,) + LEGACY
+PROTOCOL_META = "io.modelcontextprotocol/protocolVersion"
+CAPS_META = "io.modelcontextprotocol/clientCapabilities"
+SERVER_INFO_META = "io.modelcontextprotocol/serverInfo"
 INSTRUCTIONS = (
     "Use dispatch for Linux-capable builds/tests instead of local cargo/pytest/verify commands. "
     "Start with validate(repo_path): it reads .dispatch/build.json (schema 2) or .dispatch.toml "
@@ -16,13 +24,12 @@ INSTRUCTIONS = (
     "adapters. validate defaults to where=remote and wait=false; "
     "validate and submit return after submit/sync by default (wait=false). Poll status(job_id) or "
     "jobs(limit=..., repo=..., state=..., host=...) for compact summaries, and read logs(job_id, tail=...) "
-    "only when needed. Pass wait=true for a blocking final job/log on short jobs. "
+    "only when needed. Pass wait=true for a blocking final summary on short jobs; optionally bound it "
+    "with wait_seconds. "
     "submit accepts custom cmd/image; image defaults to auto-detection. macOS-only work (xcodebuild, "
     "iOS, CoreAudio/VST3/AU) can use a registered native macOS worker with needs=['darwin'] "
     "(image ignored); with no eligible host, where=auto falls back to local execution, while "
-    "where=remote queues. Available images: "
-    "engine-ci:1.100.1 (Rust), python:3.14-slim, node:24-bookworm, "
-    "ghcr.io/cirruslabs/android-sdk:36 (Android)."
+    "where=remote queues. Call images() for worker images and hosts() for current host availability."
 )
 
 
@@ -36,7 +43,7 @@ TOOLS = [
     _tool("submit",
           "Submit a build/test job, sync the working tree to the assigned host. `cmd` and `image` "
           "default from .dispatch.toml or auto-detection. Returns after submit/sync by default "
-          "(wait=false); set wait=true to wait for the final job/log. `host` "
+          "(wait=false); set wait=true for a compact final summary. `host` "
           "prefers that worker while healthy; a stale/offline pin falls back to a live "
           "worker or local execution. Auto falls back to local when no worker can take "
           "the job; `where=remote` queues instead. Supports `artifacts` globs (JUnit "
@@ -53,12 +60,14 @@ TOOLS = [
            "memory_mb": {"type": "integer"},
            "timeout_s": {"type": "integer"},
            "host": {"type": "string"},
-           "wait": {"type": "boolean", "description": "Wait for completion; default false."}},
+           "wait": {"type": "boolean", "description": "Wait for completion; default false."},
+           "wait_seconds": {"type": "number",
+                            "description": "With wait=true, maximum seconds to block before returning a job id to poll."}},
           ["repo_path"]),
     _tool("validate",
           "Validate a repository using .dispatch.toml or auto-detected defaults. Defaults: "
           "where=remote, wait=false (returns the queued job for status polling), needs=[linux], "
-          "timeout=1800s. Use wait=true for the final job/log. Supports idempotency_key. "
+          "timeout=1800s. Use wait=true for a compact final summary. Supports idempotency_key. "
           "Overrides cmd/image/where/host/"
           "timeout_s/caches/cpus/memory_mb/artifacts.",
           {"repo_path": {"type": "string"},
@@ -73,7 +82,9 @@ TOOLS = [
            "timeout_s": {"type": "integer"},
            "host": {"type": "string"},
            "idempotency_key": {"type": "string"},
-           "wait": {"type": "boolean", "description": "Wait for completion; default false for validate."}},
+           "wait": {"type": "boolean", "description": "Wait for completion; default false for validate."},
+           "wait_seconds": {"type": "number",
+                            "description": "With wait=true, maximum seconds to block before returning a job id to poll."}},
           ["repo_path"]),
     _tool("explain",
           "Show the resolved build plan for a repo without submitting a job: source, adapter, image, "
@@ -98,8 +109,10 @@ TOOLS = [
           "host. Use this to recover a job id after context loss; call logs(job_id) for output.",
           {"limit": {"type": "integer", "description": "Maximum jobs to return (1-100, default 10)."},
            "repo": {"type": "string"},
+           "repo_path": {"type": "string", "description": "Canonical checkout path to filter by."},
            "state": {"type": "string", "description": "For example queued, running, local, done, failed."},
-           "host": {"type": "string"}},
+           "host": {"type": "string"},
+           "since": {"type": "number", "description": "Only jobs created at/after this Unix timestamp."}},
           []),
     _tool("logs", "Read the log for a job; use optional tail to return only the last N lines.",
           {"job_id": {"type": "string"},
@@ -115,8 +128,11 @@ TOOLS = [
 ]
 
 
-def _text(payload):
-    return {"content": [{"type": "text", "text": json.dumps(payload)}]}
+def _text(payload, is_error=False):
+    result = {"content": [{"type": "text", "text": json.dumps(payload)}]}
+    if is_error:
+        result["isError"] = True
+    return result
 
 
 def _job_payload(job):
@@ -128,11 +144,23 @@ def _job_payload(job):
 def _job_summary(job):
     if not isinstance(job, dict):
         return job
-    keys = ("id", "repo", "state", "host", "exit_code", "duration", "error", "cache_hit",
+    keys = ("id", "repo", "repo_path", "state", "host", "exit_code", "duration", "error", "cache_hit",
             "elapsed", "created", "updated", "timings", "test_summary", "artifacts")
     out = {key: job[key] for key in keys if key in job}
-    if "state" in job:
-        out["next"] = "logs" if job["state"] in ("done", "failed", "cancelled") else "poll"
+    state = job.get("state")
+    if state:
+        terminal = state in ("done", "failed", "cancelled")
+        placement = job.get("placement") or (
+            "cache" if job.get("cache_hit") else
+            (job.get("host") or ("local" if state == "local" else "queue")))
+        out["placement"] = placement
+        out["terminal"] = terminal
+        out["cancellable"] = not terminal and placement not in ("local", "cache")
+        if state == "queued":
+            out["queued_reason"] = "no eligible worker is free; call hosts() and check requested where"
+        elif state == "pending_sync":
+            out["queued_reason"] = "waiting for the worker to sync the checkout"
+        out["next"] = "logs" if terminal else "poll"
     return out
 
 
@@ -148,6 +176,13 @@ def call_tool(name, arguments, http):
         wait = args.get("wait", False) if name != "explain" else False
         if not isinstance(wait, bool):
             raise ValueError("wait must be a boolean")
+        wait_seconds = args.get("wait_seconds") if name != "explain" else None
+        if wait_seconds is not None:
+            if (isinstance(wait_seconds, bool) or not isinstance(wait_seconds, (int, float))
+                    or not math.isfinite(float(wait_seconds)) or float(wait_seconds) < 0):
+                raise ValueError("wait_seconds must be a non-negative number")
+            if not wait:
+                raise ValueError("wait_seconds requires wait=true")
         resolved = profiles.resolve(
             repo_path,
             cmd=args.get("cmd"),
@@ -179,21 +214,23 @@ def call_tool(name, arguments, http):
             memory_mb=resolved["memory_mb"],
             timeout=int(resolved["timeout"]),
             host=resolved["host"],
-            blocking=wait)
-        return _text({"status": code, "job": _job_payload(job)})
+            blocking=wait,
+            wait_seconds=None if wait_seconds is None else float(wait_seconds))
+        return _text({"status": code, "job": _job_summary(job)},
+                     is_error=code >= 400 or not isinstance(job, dict))
     if name == "status":
         if not isinstance(arguments.get("job_id"), str) or not arguments["job_id"]:
             raise ValueError("job_id is required")
         code, data = http("GET", "/v1/jobs/" + arguments["job_id"])
         if code == 200 and isinstance(data, dict):
             data = _job_summary(data)
-        return _text({"status": code, "job": data})
+        return _text({"status": code, "job": data}, is_error=code != 200 or not isinstance(data, dict))
     if name == "jobs":
         limit = arguments.get("limit", 10)
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 100:
             raise ValueError("limit must be an integer between 1 and 100")
         filters = {}
-        for field in ("repo", "state", "host"):
+        for field in ("repo", "repo_path", "state", "host"):
             value = arguments.get(field)
             if value is None:
                 continue
@@ -201,18 +238,31 @@ def call_tool(name, arguments, http):
                 raise ValueError("%s must be a string" % field)
             if value:
                 filters[field] = value
-        code, data = http("GET", "/v1/jobs?sort=created&order=desc")
+        since = arguments.get("since")
+        if since is not None:
+            if (isinstance(since, bool) or not isinstance(since, (int, float))
+                    or not math.isfinite(float(since))):
+                raise ValueError("since must be a number")
+            filters["since"] = str(since)
+        query = {"sort": "created", "order": "desc", "limit": str(limit), **filters}
+        code, data = http("GET", "/v1/jobs?" + urlencode(query))
         if code != 200 or not isinstance(data, dict):
             return _text({"status": code, "jobs": [],
-                          "error": data.get("error") if isinstance(data, dict) else str(data)})
+                          "error": data.get("error") if isinstance(data, dict) else str(data)},
+                         is_error=True)
         jobs = [job for job in data.get("jobs", [])
-                if isinstance(job, dict) and all(job.get(field) == value
-                                                  for field, value in filters.items())]
+                if isinstance(job, dict) and all(
+                    (float(job.get("created") or 0) >= float(value) if field == "since"
+                     else job.get(field) == value)
+                    for field, value in filters.items())]
         jobs.sort(key=lambda job: (float(job.get("created") or 0), str(job.get("id") or "")),
                   reverse=True)
         listed = [_job_summary(job) for job in jobs[:limit]]
+        total = data.get("total_matching")
+        if not isinstance(total, int) or isinstance(total, bool):
+            total = len(jobs)
         return _text({"status": code, "jobs": listed, "count": len(listed),
-                      "total_matching": len(jobs)})
+                      "total_matching": total})
     if name == "logs":
         if not isinstance(arguments.get("job_id"), str) or not arguments["job_id"]:
             raise ValueError("job_id is required")
@@ -222,7 +272,8 @@ def call_tool(name, arguments, http):
         code, data = http("GET", "/v1/jobs/" + arguments["job_id"])
         if code != 200 or not isinstance(data, dict):
             return _text({"status": code, "job_id": arguments["job_id"],
-                          "error": data.get("error") if isinstance(data, dict) else str(data)})
+                          "error": data.get("error") if isinstance(data, dict) else str(data)},
+                         is_error=True)
         logs = data.get("logs") or ""
         truncated = False
         if tail is not None:
@@ -236,65 +287,138 @@ def call_tool(name, arguments, http):
         if not isinstance(arguments.get("job_id"), str) or not arguments["job_id"]:
             raise ValueError("job_id is required")
         code, data = http("DELETE", "/v1/jobs/" + arguments["job_id"])
-        return _text({"status": code, "job": data})
+        return _text({"status": code, "job": data}, is_error=code >= 400)
     if name == "retry":
         if not isinstance(arguments.get("job_id"), str) or not arguments["job_id"]:
             raise ValueError("job_id is required")
         code, data = http("POST", "/v1/jobs/%s/retry" % arguments["job_id"], {})
-        return _text({"status": code, "job": data})
+        return _text({"status": code, "job": data}, is_error=code >= 400)
     if name == "hosts":
         code, data = http("GET", "/v1/hosts")
-        return _text({"status": code, "hosts": data.get("hosts", [])})
+        return _text({"status": code, "hosts": data.get("hosts", []) if isinstance(data, dict) else []},
+                     is_error=code != 200)
     if name == "images":
         return _text({"images": profiles.DEFAULT_IMAGES})
     raise ValueError("unknown tool %r" % name)
 
 
+def _rpc_error(request_id, code, message, data=None):
+    error = {"code": code, "message": message}
+    if data is not None:
+        error["data"] = data
+    return {"jsonrpc": "2.0", "id": request_id, "error": error}
+
+
+def _is_modern(request):
+    params = request.get("params")
+    meta = params.get("_meta") if isinstance(params, dict) else None
+    return isinstance(meta, dict) and PROTOCOL_META in meta
+
+
+def _validate_modern(request):
+    params = request.get("params")
+    if not isinstance(params, dict):
+        return {"code": -32602, "message": "modern requests require object params"}
+    meta = params.get("_meta")
+    if not isinstance(meta, dict) or PROTOCOL_META not in meta:
+        return {"code": -32602, "message": "params._meta protocolVersion is required"}
+    requested = meta.get(PROTOCOL_META)
+    if requested not in SUPPORTED:
+        return {"code": -32022, "message": "Unsupported protocol version",
+                "data": {"supported": list(SUPPORTED), "requested": requested}}
+    if not isinstance(meta.get(CAPS_META), dict):
+        return {"code": -32602, "message": "params._meta clientCapabilities is required"}
+    return None
+
+
+def _complete(result):
+    out = dict(result)
+    out["resultType"] = "complete"
+    meta = dict(out.get("_meta") or {})
+    meta[SERVER_INFO_META] = {"name": "dispatch", "version": __version__}
+    out["_meta"] = meta
+    return out
+
+
+def _discover_result():
+    return _complete({"supportedVersions": list(SUPPORTED),
+                      "capabilities": {"tools": {}},
+                      "ttlMs": 3600000, "cacheScope": "public"})
+
+
+def _tools_call_response(request_id, params, http, modern=False):
+    if not isinstance(params, dict):
+        return _rpc_error(request_id, -32602, "params must be an object")
+    name = params.get("name")
+    arguments = params.get("arguments")
+    if arguments is None:
+        arguments = {}
+    try:
+        result = call_tool(name, arguments, http)
+    except (KeyError, TypeError, ValueError) as exc:
+        return _rpc_error(request_id, -32602, str(exc))
+    except Exception as exc:
+        return _rpc_error(request_id, -32603, "internal error: %s" % exc)
+    if modern:
+        result = _complete(result)
+    return {"jsonrpc": "2.0", "id": request_id, "result": result}
+
+
+def _empty_listing(method):
+    return {"resources/list": {"resources": []},
+            "resources/templates/list": {"resourceTemplates": []},
+            "prompts/list": {"prompts": []}}[method]
+
+
 def handle(request, http):
     if not isinstance(request, dict):
-        return {"jsonrpc": "2.0", "id": None,
-                "error": {"code": -32600, "message": "invalid request"}}
+        return _rpc_error(None, -32600, "invalid request")
     method = request.get("method")
     request_id = request.get("id")
+    if isinstance(method, str) and method.startswith("notifications/"):
+        return None
+    params = request.get("params") or {}
+    modern = _is_modern(request) or method == "server/discover"
+    if modern:
+        error = _validate_modern(request)
+        if error:
+            return _rpc_error(request_id, error["code"], error["message"], error.get("data"))
+        if method == "server/discover":
+            return {"jsonrpc": "2.0", "id": request_id, "result": _discover_result()}
+        if method in ("initialize", "ping"):
+            return _rpc_error(request_id, -32601, "method not found: %s" % method)
+        if method == "tools/list":
+            return {"jsonrpc": "2.0", "id": request_id, "result": _complete({"tools": TOOLS})}
+        if method == "tools/call":
+            return _tools_call_response(request_id, params, http, modern=True)
+        if isinstance(method, str) and method in ("resources/list", "resources/templates/list",
+                                                  "prompts/list"):
+            return {"jsonrpc": "2.0", "id": request_id,
+                    "result": _complete(_empty_listing(method))}
+        if request_id is None:
+            return None
+        return _rpc_error(request_id, -32601, "method not found: %s" % method)
+    if not isinstance(params, dict):
+        if method == "tools/call":
+            return _rpc_error(request_id, -32602, "params must be an object")
+        params = {}
     if method == "initialize":
+        requested = params.get("protocolVersion")
         return {"jsonrpc": "2.0", "id": request_id,
-                "result": {"protocolVersion": PROTOCOL,
+                "result": {"protocolVersion": requested if requested in LEGACY else LEGACY_PROTOCOL,
                            "capabilities": {"tools": {}},
                            "serverInfo": {"name": "dispatch", "version": __version__},
                            "instructions": INSTRUCTIONS}}
-    if method == "notifications/initialized":
-        return None
     if method == "ping":
         return {"jsonrpc": "2.0", "id": request_id, "result": {}}
-    if method == "resources/list":
-        return {"jsonrpc": "2.0", "id": request_id, "result": {"resources": []}}
-    if method == "resources/templates/list":
-        return {"jsonrpc": "2.0", "id": request_id,
-                "result": {"resourceTemplates": []}}
-    if method == "prompts/list":
-        return {"jsonrpc": "2.0", "id": request_id, "result": {"prompts": []}}
+    if isinstance(method, str) and method in ("resources/list", "resources/templates/list",
+                                              "prompts/list"):
+        return {"jsonrpc": "2.0", "id": request_id, "result": _empty_listing(method)}
     if method == "tools/list":
         return {"jsonrpc": "2.0", "id": request_id, "result": {"tools": TOOLS}}
     if method == "tools/call":
-        params = request.get("params") or {}
-        if not isinstance(params, dict):
-            return {"jsonrpc": "2.0", "id": request_id,
-                    "error": {"code": -32602, "message": "params must be an object"}}
-        name = params.get("name")
-        arguments = params.get("arguments")
-        if arguments is None:
-            arguments = {}
-        try:
-            result = call_tool(name, arguments, http)
-        except (KeyError, TypeError, ValueError) as exc:
-            return {"jsonrpc": "2.0", "id": request_id,
-                    "error": {"code": -32602, "message": str(exc)}}
-        except Exception as exc:
-            return {"jsonrpc": "2.0", "id": request_id,
-                    "error": {"code": -32603, "message": "internal error: %s" % exc}}
-        return {"jsonrpc": "2.0", "id": request_id, "result": result}
-    return {"jsonrpc": "2.0", "id": request_id,
-            "error": {"code": -32601, "message": "method not found"}}
+        return _tools_call_response(request_id, params, http)
+    return _rpc_error(request_id, -32601, "method not found")
 
 
 def serve(stdin=None, stdout=None, http=None):

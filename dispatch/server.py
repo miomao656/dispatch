@@ -201,6 +201,10 @@ class Manager:
         client_platform = client_platform.strip().lower()
         if len(client_platform) > 32:
             return None, 400, {"error": "client_platform must be at most 32 characters"}
+        repo_path = spec.get("repo_path") or ""
+        if not isinstance(repo_path, str) or len(repo_path) > 4096:
+            return None, 400, {"error": "repo_path must be a string of at most 4096 characters"}
+        repo_path = repo_path.strip()
         now = time.time()
         job_id = "bld-" + secrets.token_hex(8)
         cmd_json = json.dumps(cmd)
@@ -213,7 +217,8 @@ class Manager:
             spec.get("tree_id", ""), cmd_json, image, needs_json, now,
             self.cfg["cache_ttl"], repo))
         base = {
-            "id": job_id, "repo": repo, "cmd": cmd_json, "image": image,
+            "id": job_id, "repo": repo, "repo_path": repo_path,
+            "cmd": cmd_json, "image": image,
             "needs": needs_json,
             "requested": where,
             "requested_host": requested_host,
@@ -266,16 +271,34 @@ class Manager:
         job = self.store.get_job(job_id)
         return (job, 200, None) if job else (None, 404, {"error": "unknown job"})
 
-    def jobs(self, sort="created", order="asc"):
+    def jobs(self, sort="created", order="asc", limit=None, repo=None, repo_path=None,
+             state=None, host=None, since=None):
         if sort not in SORT_FIELDS:
             raise ValueError("sort must be one of: %s" % ", ".join(SORT_FIELDS))
         if order not in SORT_ORDERS:
             raise ValueError("order must be one of: %s" % ", ".join(SORT_ORDERS))
+        if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int)
+                                  or limit < 1 or limit > 1000):
+            raise ValueError("limit must be an integer between 1 and 1000")
+        if since is not None and (isinstance(since, bool) or not isinstance(since, (int, float))):
+            raise ValueError("since must be a number")
         now = time.time()
         jobs = [self.public(job, now=now, include_logs=False)
                 for job in self.store.list_jobs()]
+        if repo:
+            jobs = [job for job in jobs if job.get("repo") == repo]
+        if repo_path:
+            jobs = [job for job in jobs if job.get("repo_path") == repo_path]
+        if state:
+            jobs = [job for job in jobs if job.get("state") == state]
+        if host:
+            jobs = [job for job in jobs if job.get("host") == host]
+        if since is not None:
+            jobs = [job for job in jobs if float(job.get("created") or 0) >= float(since)]
         jobs.sort(key=lambda job: (job[sort], job["created"], job["id"]),
                   reverse=order == "desc")
+        if limit is not None:
+            jobs = jobs[:limit]
         return jobs
 
     def ready(self, job_id, body):
@@ -771,7 +794,8 @@ class Manager:
 
     def public(self, job, now=None, include_logs=True):
         now = time.time() if now is None else now
-        out = {k: job[k] for k in ("id", "repo", "image", "state", "host", "workspace",
+        out = {k: job[k] for k in ("id", "repo", "repo_path", "requested", "image", "state",
+                                   "host", "workspace",
                                    "ssh_host", "exit_code", "duration", "attempts", "cache_hit",
                                    "client_platform",
                                    "created", "updated")}
@@ -881,11 +905,27 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/v1/jobs":
             query = parse_qs(urlsplit(self.path).query)
             try:
-                jobs = mgr.jobs(sort=query.get("sort", ["created"])[0],
-                                order=query.get("order", ["asc"])[0])
+                limit = query.get("limit", [None])[0]
+                limit = int(limit) if limit not in (None, "") else None
+                since = query.get("since", [None])[0]
+                since = float(since) if since not in (None, "") else None
+                jobs = mgr.jobs(
+                    sort=query.get("sort", ["created"])[0],
+                    order=query.get("order", ["asc"])[0],
+                    repo=query.get("repo", [""])[0],
+                    repo_path=query.get("repo_path", [""])[0],
+                    state=query.get("state", [""])[0],
+                    host=query.get("host", [""])[0],
+                    since=since,
+                )
             except ValueError as exc:
                 return self._send(400, {"error": str(exc)})
-            return self._send(200, {"jobs": jobs})
+            total = len(jobs)
+            if limit is not None:
+                if limit < 1 or limit > 1000:
+                    return self._send(400, {"error": "limit must be an integer between 1 and 1000"})
+                jobs = jobs[:limit]
+            return self._send(200, {"jobs": jobs, "total_matching": total})
         if path.startswith("/v1/jobs/") and path.endswith("/artifact"):
             job_id = path.split("/")[3]
             data, code, err = mgr.get_artifact(job_id)

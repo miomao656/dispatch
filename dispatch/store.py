@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS hosts (
 CREATE TABLE IF NOT EXISTS jobs (
   id TEXT PRIMARY KEY,
   repo TEXT NOT NULL,
+  repo_path TEXT NOT NULL DEFAULT '',
   cmd TEXT NOT NULL,
   image TEXT NOT NULL,
   needs TEXT NOT NULL,
@@ -97,6 +98,10 @@ class Store:
             if "requested_host" not in job_cols:
                 self._db.execute(
                     "ALTER TABLE jobs ADD COLUMN requested_host TEXT NOT NULL DEFAULT ''")
+                self._db.commit()
+            if "repo_path" not in job_cols:
+                self._db.execute(
+                    "ALTER TABLE jobs ADD COLUMN repo_path TEXT NOT NULL DEFAULT ''")
                 self._db.commit()
             for name, ddl in (
                 ("artifact_patterns", "TEXT NOT NULL DEFAULT '[]'"),
@@ -187,7 +192,7 @@ class Store:
     def create_job(self, job):
         now = time.time()
         job = dict(job)
-        defaults = {"needs": "[]", "requested": "auto", "requested_host": "",
+        defaults = {"needs": "[]", "requested": "auto", "requested_host": "", "repo_path": "",
                     "tree_id": "", "caches": "[]", "artifact_patterns": "[]",
                     "artifacts": "[]", "test_summary": None, "idempotency_key": "",
                     "cpus": None, "memory_mb": None,
@@ -200,7 +205,7 @@ class Store:
                     "error": None}
         for key, value in defaults.items():
             job.setdefault(key, value)
-        cols = ("id", "repo", "cmd", "image", "needs", "requested", "requested_host",
+        cols = ("id", "repo", "repo_path", "cmd", "image", "needs", "requested", "requested_host",
                 "tree_id", "caches", "artifact_patterns", "artifacts", "test_summary",
                 "idempotency_key", "cpus", "memory_mb",
                 "state", "host", "ssh_host", "workspace", "timeout_s", "client_platform", "created",

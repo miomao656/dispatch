@@ -10,6 +10,8 @@ def ok_http(record=None):
     def call(method, path, body=None):
         if record is not None:
             record.append((method, path, body))
+        if method == "POST" and path == "/v1/jobs":
+            return 202, {"id": "bld-1", "state": "running"}
         if method == "GET" and path == "/v1/hosts":
             return 200, {"hosts": [{"name": "worker-c"}]}
         return 200, {"job": {"id": "bld-1", "state": "running"}}
@@ -19,7 +21,7 @@ def ok_http(record=None):
 def test_initialize_notification_ping_and_unknown():
     http = ok_http()
     init = mcp.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize"}, http)
-    assert init["result"]["protocolVersion"] == mcp.PROTOCOL
+    assert init["result"]["protocolVersion"] == mcp.LEGACY_PROTOCOL
     assert "tools" in init["result"]["capabilities"]
     assert "validate(repo_path)" in init["result"]["instructions"]
     assert "remote" in init["result"]["instructions"]
@@ -138,7 +140,7 @@ def test_serve_reads_lines_and_skips_noise():
     mcp.serve(io.StringIO(raw), stdout, http=ok_http())
     lines = [json.loads(line) for line in stdout.getvalue().strip().splitlines()]
     assert len(lines) == 3
-    assert lines[0]["result"]["protocolVersion"] == mcp.PROTOCOL
+    assert lines[0]["result"]["protocolVersion"] == mcp.LEGACY_PROTOCOL
 
 
 def test_resource_and_prompt_listing_is_empty_but_valid():
@@ -182,10 +184,11 @@ def test_jobs_lists_compact_summaries_with_filters():
     out = mcp.call_tool("jobs", {"limit": 2, "repo": "my-app", "state": "running",
                                  "host": "worker-c"}, fake_http)
     payload = json.loads(out["content"][0]["text"])
-    assert requests == [("GET", "/v1/jobs?sort=created&order=desc")]
+    assert requests == [("GET", "/v1/jobs?sort=created&order=desc&limit=2&repo=my-app&state=running&host=worker-c")]
     assert payload["count"] == 1 and payload["total_matching"] == 1
     assert payload["jobs"] == [{"id": "new", "repo": "my-app", "state": "running",
-                                "host": "worker-c", "created": 3, "next": "poll"}]
+                                "host": "worker-c", "created": 3, "placement": "worker-c",
+                                "terminal": False, "cancellable": True, "next": "poll"}]
     assert "logs" not in payload["jobs"][0]
 
     out = mcp.call_tool("jobs", {"limit": 2}, fake_http)

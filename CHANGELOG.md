@@ -4,6 +4,24 @@ All notable user-visible changes are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and releases use
 [Semantic Versioning](https://semver.org/).
 
+## [2.1.0] — 2026-12-18
+
+### Added
+
+- Dual-era MCP stdio support: modern `2026-07-28` (`server/discover`, stateless per-request `_meta`,
+  `resultType`, `serverInfo`) alongside legacy `initialize` versions through `2025-06-18`.
+- `wait_seconds` on MCP `validate`/`submit` for bounded blocking; blocking calls return only a compact summary
+  and never inline logs.
+- `repo_path` on jobs (with additive SQLite migration), server-side `jobs` filters for
+  `repo`/`repo_path`/`state`/`host`/`since` and `limit`, plus `total_matching`.
+- Job summaries expose `placement`, `terminal`, `cancellable`, `repo_path`, queued/pending-sync reason and
+  `next` hints. Failed MCP tool results now set `isError: true`.
+
+### Changed
+
+- MCP `validate`/`submit` blocking results are compact summaries; read logs through `logs(job_id, tail=...)`.
+- Server instructions no longer hard-code the image list; call `images()`/`hosts()` for current values.
+
 ## [2.0.2] — 2026-12-18
 
 ### Fixed

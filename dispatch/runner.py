@@ -166,10 +166,11 @@ def _client_platform():
 def run_job(http, repo, cmd, image, needs=(), where="auto", caches=(), timeout=600,
             host=None, sync=None, wait=None, local_runner=None, tree=None,
             clock=time.time, sleep=time.sleep, artifacts=(), idempotency_key=None,
-            cpus=None, memory_mb=None, blocking=True):
+            cpus=None, memory_mb=None, blocking=True, wait_seconds=None):
     """Submit, sync if needed, wait, and return (job, http_status)."""
     spec = {
         "repo": os.path.basename(repo.rstrip("/")),
+        "repo_path": os.path.realpath(os.path.expanduser(repo)),
         "cmd": list(cmd),
         "image": image,
         "needs": list(needs),
@@ -199,7 +200,8 @@ def run_job(http, repo, cmd, image, needs=(), where="auto", caches=(), timeout=6
         job["_placement"] = job.get("host") or (
             "local" if job.get("state") == "local" else "queue")
         return job, status
-    deadline = clock() + timeout + 120
+    deadline = (clock() + max(0.0, float(wait_seconds)) if blocking and wait_seconds is not None
+                else clock() + timeout + 120)
     placement = job.get("host") or ("local" if job.get("state") == "local" else "queue")
     while True:
         state = job.get("state")
