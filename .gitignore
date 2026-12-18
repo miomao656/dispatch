@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+.pytest_cache/
+.coverage
+*.pyc
+*.sqlite3
+
+dispatch.egg-info/
+deploy/*.env
+dist/
+build/
+*.egg-info/
+.archify/
+docs/diagrams/*.finalize*.json
+docs/diagrams/*.browser-check.json

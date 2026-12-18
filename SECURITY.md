@@ -1,0 +1,32 @@
+# Security policy
+
+## Reporting a vulnerability
+
+Please **do not** open a public issue for a suspected vulnerability. Use GitHub's
+[private vulnerability reporting](https://github.com/miomao656/dispatch/security/advisories/new) for this
+repository. Include the affected version, a minimal reproduction, the impact, and any suggested mitigation.
+
+Supported versions: the latest 1.x release receives security fixes; older 0.x releases are unsupported.
+
+## Deployment notes
+
+Dispatch is a **single-owner, trusted-network** tool. It has bearer-token authentication, but no built-in TLS,
+RBAC, multi-tenancy, audit log, or rate limiting.
+
+- Run the hub on a private network, VPN, or behind a TLS-terminating reverse proxy; never expose `:8129`
+  directly to the public internet.
+- Keep `DISPATCH_TOKEN`, per-host tokens and `agent.env` files out of source control, logs and issue reports.
+  Rotate a token if it may have leaked; tokens are stored on the hub as issued.
+- Only run trusted repositories and commands. Docker workers drop capabilities, use a non-root user and avoid
+  mounting the Docker socket into jobs, but the **native backend has no container isolation** and runs on the
+  worker with the agent's user permissions.
+- Local fallback (`state=local`) executes on the requesting device. The hub cannot stop that process; use
+  `where=remote` when jobs must be hub-managed and cancellable.
+- Treat artifacts and logs as untrusted input. They are size-capped and confined to configured roots, but
+  review them before opening or executing.
+
+## Scope
+
+The security boundary is the hub token and the worker's own host security. Reports about documentation
+examples, unsupported 0.x releases, or features explicitly listed as out of scope in
+[USE-CASES.md](USE-CASES.md) may be closed as out of scope.

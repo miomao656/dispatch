@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-label="dispatch">
+  <title>dispatch</title>
+  <desc>Three queued jobs converging through a scheduler into one worker.</desc>
+  <g fill="none" stroke="#0b1220" stroke-width="3.5" stroke-linecap="round">
+    <path d="M29 40 C44 40 44 64 56 64"/>
+    <path d="M29 64 L56 64"/>
+    <path d="M29 88 C44 88 44 64 56 64"/>
+    <circle cx="64" cy="64" r="10" stroke-width="4"/>
+    <path d="M74 64 L96 64" stroke-width="4"/>
+  </g>
+  <g fill="#64748b">
+    <circle cx="24" cy="40" r="5"/>
+    <circle cx="24" cy="64" r="5"/>
+    <circle cx="24" cy="88" r="5"/>
+  </g>
+  <circle cx="64" cy="64" r="3" fill="#0f766e"/>
+  <path d="M96 56.5 L107 64 L96 71.5 Z" fill="#0f766e"/>
+</svg>

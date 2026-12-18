@@ -1,0 +1,56 @@
+---
+name: build-validation
+description: Run builds and tests through the dispatch service instead of the local machine.
+---
+
+# Running validation through `dispatch`
+
+Use the dispatch MCP tools when you need a real build/test result. On a
+Linux-capable project, load this skill and submit **before** running a local build/test. The default call is
+`validate(repo_path)`: it reads `.dispatch/build.json` (schema 2) or `.dispatch.toml`, built-in adapters
+(`cargo`, `pytest`, `node`, `gradle`) or auto-detects, sends remotely, and returns a queued job (`wait=false`);
+poll `status` for the result. Use `explain(repo_path)` to see the resolved plan, source, adapter, effective
+cmd (setup/workdir folded in), caches, artifacts and timeout without submitting. `submit` is for custom
+commands/overrides.
+
+## When
+
+- **Use dispatch** for `cargo check/clippy/test`, `pytest`, `vitest`, `./gradlew` unit tests and APK builds —
+  anything that runs on Linux and takes more than ~5 s. Do not silently fall back to local builds.
+- **macOS/iOS work** (`xcodebuild`, iOS simulators, CoreAudio/VST3/ObjC/AU): no native macOS dispatch host is
+  currently registered, so this runs locally. If a native macOS worker is registered, send
+  `needs:["darwin"]`: it routes remotely; with no eligible host, `where=auto` falls back local, while
+  `where="remote"` queues. Native workers ignore `image` and Docker CPU/memory limits; project toolchains
+  (Xcode, Rust, ffmpeg) must be installed on the Mac itself. Intel macOS cannot run arm64-only prebuilt
+  dependencies (e.g. `ort-sys`); use Apple Silicon for those.
+- If an image lacks a system library, report the image gap; don't switch to local Linux builds.
+- For interactive checks under ~5 s, running locally is still fine.
+
+Image examples: Rust/Linux `engine-ci:1.100.1`; Python `python:3.14-slim`; Node `node:24-bookworm`;
+Android `ghcr.io/cirruslabs/android-sdk:36`.
+
+## How
+
+1. `validate` with `repo_path` (absolute local path). It uses `.dispatch/build.json` schema 2 or
+   `.dispatch.toml` (including `adapter`, `setup`, `workdir`, `test_summary`) and adapters/auto-detection for
+   `cmd`, `image`, cache and defaults; explicit `cmd`/`image`/`where`/`host`/`timeout_s` override. Defaults:
+   `where=remote`, `wait=false`, `timeout=1800`, `needs=["linux"]`. For a custom build use
+   `submit(repo_path, cmd, image, ...)`; `image` may be omitted/`auto`, and `images` lists known defaults.
+2. `status` with the returned id until `state` is `done`, `failed` or `cancelled`. Pass `wait=true` to
+   `validate`/`submit` for a blocking final-job-and-log result on short jobs.
+3. Read the compact result first; `status` returns the full log and timings. A `cache_hit: true` job returns
+   the log of the run that populated the cache.
+4. `cancel` to stop work you no longer need; `retry` to re-queue a finished job; `hosts` to check drain state.
+5. If a job fails in a way that looks environmental, reproduce the same command locally once before reporting a
+   dispatch bug — the service runs the same image and command.
+6. CLI fallback: `dispatch run --repo <path> --image <img> -- <cmd>`; the installed wrapper sources
+   `~/.config/dispatch/client.env`. `dispatch hosts` shows worker/drain state. Prefer MCP
+   `validate(repo_path)` in agent sessions because it needs no image/cmd choices when a `.dispatch.toml` or
+   recognized project exists.
+
+## Rules
+
+- Never sync or embed secrets: signing keystores and `local.properties` are excluded by the client.
+- Long jobs are fine: workers renew their lease on every heartbeat (60 s TTL), so a 15-minute build will not be
+  requeued.
+- One running job per `(host, repo)` — a second job of the same repo queues until the first finishes.

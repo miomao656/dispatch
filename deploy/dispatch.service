@@ -1,0 +1,17 @@
+[Unit]
+StartLimitIntervalSec=600
+StartLimitBurst=10
+Description=dispatch control plane (queue, placement, dashboard, MCP backend)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/dispatch
+EnvironmentFile=%h/.config/dispatch/dispatch.env
+ExecStart=%h/dispatch/.venv/bin/python -m dispatch.server --host 0.0.0.0 --port 8129 --db %h/.local/state/dispatch/state.db
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

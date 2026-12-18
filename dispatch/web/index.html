@@ -1,0 +1,416 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>dispatch</title>
+<style>
+  :root { color-scheme: dark; --bg:#0e1116; --panel:#161b22; --line:#30363d; --fg:#e6edf3;
+          --muted:#8b949e; --ok:#3fb950; --warn:#d29922; --err:#f85149; --accent:#58a6ff; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:13px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
+         background:var(--bg); color:var(--fg); }
+  header { padding:14px 20px; border-bottom:1px solid var(--line); display:flex; gap:16px;
+           align-items:center; }
+  .brand { display:inline-flex; align-items:center; gap:9px; color:inherit;
+           text-decoration:none; }
+  .brand svg { width:26px; height:26px; display:block; flex:none; }
+  h1 { font-size:16px; margin:0; font-weight:600; letter-spacing:-.01em; }
+  h2 { font-size:12px; text-transform:uppercase; letter-spacing:.08em; color:var(--muted);
+       margin:0 0 8px; }
+  main { padding:16px 20px; display:grid; gap:16px; grid-template-columns: 2fr 1fr; }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px; }
+  .full { grid-column: 1 / -1; }
+  .row { display:flex; gap:10px; flex-wrap:wrap; }
+  .chip { border:1px solid var(--line); border-radius:99px; padding:2px 9px; color:var(--muted); }
+  .chip b { color:var(--fg); }
+  table { width:100%; border-collapse:collapse; }
+  th, td { text-align:left; padding:5px 6px; border-bottom:1px solid var(--line);
+           white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:280px; }
+  th { color:var(--muted); font-weight:500; }
+  .scroll { overflow-x:auto; }
+  .sortbtn { background:none; border:0; padding:0; color:inherit; font:inherit; cursor:pointer; }
+  .sortbtn:hover { color:var(--fg); border:0; }
+  .progress-cell { min-width:150px; }
+  .stages { display:inline-flex; gap:2px; vertical-align:middle; }
+  .stages i { display:block; width:11px; height:7px; border-radius:2px;
+              background:#21262d; border:1px solid var(--line); }
+  .stages i.on { background:var(--warn); border-color:var(--warn); }
+  .stages.done i.on { background:var(--ok); border-color:var(--ok); }
+  .stages.failed i.on, .stages.cancelled i.on { background:var(--err); border-color:var(--err); }
+  .stages i.cur.running, .stages i.cur.local { background:var(--accent); border-color:var(--accent);
+              animation:pulse 1.1s ease-in-out infinite; }
+  .stage-label { margin-left:6px; font-size:11px; }
+  @keyframes pulse { 50% { opacity:.35; } }
+  @media (prefers-reduced-motion: reduce) {
+    .stages i.cur.running, .stages i.cur.local { animation:none; }
+  }
+  .done { color:var(--ok); } .failed, .cancelled { color:var(--err); }
+  .running, .ready { color:var(--accent); } .queued, .pending_sync, .local { color:var(--warn); }
+  button { background:#21262d; color:var(--fg); border:1px solid var(--line); border-radius:5px;
+           padding:2px 8px; font:inherit; cursor:pointer; }
+  button:hover { border-color:var(--accent); }
+  input { background:#0d1117; color:var(--fg); border:1px solid var(--line); border-radius:5px;
+          padding:3px 7px; font:inherit; width:110px; }
+  #token { color:var(--ok); white-space:pre-wrap; margin-top:8px; }
+  .muted { color:var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <a class="brand" href="/" aria-label="dispatch dashboard">
+    <svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" aria-hidden="true">
+      <g fill="none" stroke="#e6edf3" stroke-width="3.5" stroke-linecap="round">
+        <path d="M29 40 C44 40 44 64 56 64"/>
+        <path d="M29 64 L56 64"/>
+        <path d="M29 88 C44 88 44 64 56 64"/>
+        <circle cx="64" cy="64" r="10" stroke-width="4"/>
+        <path d="M74 64 L96 64" stroke-width="4"/>
+      </g>
+      <g fill="#94a3b8">
+        <circle cx="24" cy="40" r="5"/>
+        <circle cx="24" cy="64" r="5"/>
+        <circle cx="24" cy="88" r="5"/>
+      </g>
+      <circle cx="64" cy="64" r="3" fill="#2dd4bf"/>
+      <path d="M96 56.5 L107 64 L96 71.5 Z" fill="#2dd4bf"/>
+    </svg>
+    <h1>dispatch</h1>
+  </a>
+  <input id="tok" placeholder="client token" aria-label="client token" style="width:200px">
+  <span class="muted" id="ts">…</span>
+  <span class="row" id="chips"></span>
+</header>
+<main>
+  <section class="panel">
+    <h2>Jobs <span id="jobcount" class="muted" style="text-transform:none;letter-spacing:0"></span></h2>
+    <div class="scroll">
+      <table><thead><tr>
+        <th scope="col">id</th><th scope="col">repo</th>
+        <th scope="col" title="Dispatch lifecycle stage (queued → syncing → ready → running → done), not build completion">progress</th>
+        <th scope="col">host</th>
+        <th scope="col" id="th-created" aria-sort="descending"><button class="sortbtn" type="button" onclick="setSort('created')">added <span id="arr-created">▼</span></button></th>
+        <th scope="col" id="th-elapsed" aria-sort="none"><button class="sortbtn" type="button" onclick="setSort('elapsed')">elapsed <span id="arr-elapsed"></span></button></th>
+        <th scope="col" title="JUnit pass/total, if a test report was uploaded">tests</th>
+        <th scope="col">exit</th><th scope="col">cache</th><th scope="col">actions</th>
+      </tr></thead><tbody id="jobs"></tbody></table>
+    </div>
+  </section>
+  <section class="panel">
+    <h2>Hosts</h2>
+    <div class="scroll">
+      <table><thead><tr><th scope="col">name</th><th scope="col">connect</th><th scope="col">labels</th><th scope="col">slots</th><th scope="col">uid</th><th scope="col">status</th><th scope="col"><span class="muted">actions</span></th></tr></thead>
+        <tbody id="hosts"></tbody></table>
+    </div>
+    <h2 style="margin-top:14px">Host settings</h2>
+    <div class="row">
+      <input id="hname" placeholder="name (e.g. worker-c)" aria-label="host name">
+      <input id="hssh" placeholder="ssh target / hostname" aria-label="SSH target" style="width:230px">
+      <input id="hslots" placeholder="slots" aria-label="slots" value="1">
+      <input id="huid" placeholder="uid" aria-label="uid" value="1000">
+      <input id="hlabels" placeholder="labels" aria-label="labels" value="linux">
+      <input id="hworkspace" placeholder="workspace root" aria-label="workspace root" style="width:190px">
+      <button id="hadd">add host</button>
+      <button id="hcancel" hidden>cancel</button>
+    </div>
+    <div class="muted" style="margin-top:6px;font-size:11px">SSH target may be a hostname, hostname/IP, or user@host. The dispatch client uses it to sync the tree.</div>
+    <div id="token"></div>
+  </section>
+  <section class="panel full">
+    <h2>Job log / events <span class="muted">(click “logs” on a job)</span></h2>
+    <div id="log" class="muted" aria-live="polite" style="max-height:340px;overflow:auto;white-space:pre-wrap">…</div>
+  </section>
+</main>
+<script>
+const el = (id) => document.getElementById(id);
+const token = () => localStorage.getItem("dispatch_token") || "";
+function authHeaders(extra) {
+  const headers = Object.assign({}, extra || {});
+  if (token()) headers.Authorization = "Bearer " + token();
+  return headers;
+}
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]));
+
+const STAGES = {
+  queued: [1, "queued"], pending_sync: [2, "syncing"], ready: [3, "ready"],
+  local: [4, "local"], running: [4, "running"], done: [5, "done"],
+  failed: [5, "failed"], cancelled: [5, "cancelled"],
+};
+const stageInfo = (job) => STAGES[job.state] || [1, job.state || "unknown"];
+
+function progressHtml(job) {
+  const [step, label] = stageInfo(job);
+  const cells = [1, 2, 3, 4, 5].map((n) =>
+    `<i class="${n <= step ? "on" : ""}${n === step ? " cur" : ""}"></i>`).join("");
+  const title = `Pipeline stage ${step}/5 (${label}) — dispatch lifecycle, not build completion`;
+  return `<span class="stages ${esc(job.state)}" role="progressbar" aria-valuemin="1" aria-valuemax="5" ` +
+    `aria-valuenow="${step}" aria-valuetext="${esc(label)}" aria-label="${esc(title)}" title="${esc(title)}">${cells}</span>` +
+    `<span class="stage-label ${esc(job.state)}">${esc(label)}</span>`;
+}
+
+function fullTime(ts) {
+  const d = new Date(Number(ts) * 1000);
+  return Number.isFinite(d.getTime()) ? d.toLocaleString() : "—";
+}
+
+function fmtTime(ts) {
+  const d = new Date(Number(ts) * 1000);
+  if (!Number.isFinite(d.getTime())) return "—";
+  const sameDay = d.toDateString() === new Date().toDateString();
+  return sameDay
+    ? d.toLocaleTimeString([], { hour12: false })
+    : d.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
+}
+
+function fmtElapsed(sec) {
+  if (sec === null || sec === undefined || !Number.isFinite(Number(sec))) return "—";
+  const s = Math.max(0, Number(sec));
+  if (s < 60) return s.toFixed(1) + "s";
+  const whole = Math.round(s);
+  if (whole < 3600) return Math.floor(whole / 60) + "m " + String(whole % 60).padStart(2, "0") + "s";
+  return Math.floor(whole / 3600) + "h " + String(Math.floor((whole % 3600) / 60)).padStart(2, "0") + "m";
+}
+
+let sortKey = "created";
+let sortDir = "desc";
+try {
+  const saved = JSON.parse(localStorage.getItem("dispatch_sort") || "null");
+  if (saved && ["created", "elapsed"].includes(saved.key) && ["asc", "desc"].includes(saved.dir)) {
+    sortKey = saved.key;
+    sortDir = saved.dir;
+  }
+} catch (_) {}
+
+function renderSortArrows() {
+  el("arr-created").textContent = sortKey === "created" ? (sortDir === "asc" ? "▲" : "▼") : "";
+  el("arr-elapsed").textContent = sortKey === "elapsed" ? (sortDir === "asc" ? "▲" : "▼") : "";
+  for (const [key, id] of [["created", "th-created"], ["elapsed", "th-elapsed"]]) {
+    el(id).setAttribute("aria-sort", key === sortKey ? (sortDir === "asc" ? "ascending" : "descending") : "none");
+  }
+}
+
+function setSort(key) {
+  if (sortKey === key) sortDir = sortDir === "asc" ? "desc" : "asc";
+  else { sortKey = key; sortDir = "desc"; }
+  try { localStorage.setItem("dispatch_sort", JSON.stringify({ key: sortKey, dir: sortDir })); } catch (_) {}
+  renderSortArrows();
+  refresh();
+}
+
+async function api(method, path, body) {
+  try {
+    const res = await fetch(path, { method, headers: authHeaders({ "Content-Type": "application/json" }),
+                                    body: body ? JSON.stringify(body) : undefined });
+    return { status: res.status, body: await res.json().catch(() => ({})) };
+  } catch (err) {
+    return { status: 0, body: { error: String(err) } };
+  }
+}
+
+async function showLogs(id) {
+  el("log").textContent = "loading " + id + " …";
+  try {
+    const res = await fetch("/v1/jobs/" + id, { headers: authHeaders() });
+    if (!res.ok) {
+      el("log").textContent = `logs failed: HTTP ${res.status}`;
+      return;
+    }
+    const job = await res.json();
+    el("log").textContent =
+      `job ${job.id} · ${job.state} · exit ${job.exit_code ?? "—"} · host ${job.host || "—"} · cache ${job.cache_hit}\n` +
+      "─".repeat(72) + "\n" + (job.logs || "(no log yet)");
+  } catch (err) {
+    el("log").textContent = "logs failed: " + err;
+  }
+}
+
+async function downloadArtifact(id) {
+  try {
+    const res = await fetch("/v1/jobs/" + id + "/artifact", { headers: authHeaders() });
+    if (!res.ok) {
+      el("log").textContent = `artifact download failed: HTTP ${res.status}`;
+      return;
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `dispatch-${id}.tar.gz`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch (err) {
+    el("log").textContent = "artifact download failed: " + err;
+  }
+}
+
+async function act(method, path) {
+  const out = await api(method, path);
+  el("log").textContent = `${method} ${path} → ${out.status} ${JSON.stringify(out.body).slice(0, 300)}`;
+  refresh();
+}
+
+let hostCache = [];
+let editingHost = null;
+
+function resetHostForm() {
+  editingHost = null;
+  el("hname").disabled = false;
+  el("hname").value = "";
+  el("hssh").value = "";
+  el("hslots").value = "1";
+  el("huid").value = "1000";
+  el("hlabels").value = "linux";
+  el("hworkspace").value = "";
+  el("hadd").textContent = "add host";
+  el("hcancel").hidden = true;
+}
+
+function editHost(name) {
+  const h = hostCache.find((item) => item.name === name);
+  if (!h) return;
+  editingHost = h.name;
+  el("hname").disabled = true;
+  el("hname").value = h.name;
+  el("hssh").value = h.ssh_host || "";
+  el("hslots").value = h.slots;
+  el("huid").value = h.uid;
+  el("hlabels").value = (h.labels || []).join(",");
+  el("hworkspace").value = h.workspace_root || "";
+  el("hadd").textContent = "save host";
+  el("hcancel").hidden = false;
+  el("hssh").focus();
+}
+
+function showHostToken(name, token) {
+  el("token").textContent = token
+    ? `host token (shown once): ${token}\nagent: dispatch-agent --name ${name} --token ${token}`
+    : "";
+}
+
+async function saveHost() {
+  const name = el("hname").value.trim();
+  if (!name) {
+    el("token").textContent = "host name is required";
+    return;
+  }
+  const body = {
+    name,
+    ssh_host: el("hssh").value.trim() || name,
+    slots: Number(el("hslots").value || 1),
+    uid: Number(el("huid").value || 1000),
+    labels: el("hlabels").value.split(",").map((x) => x.trim()).filter(Boolean),
+    workspace_root: el("hworkspace").value.trim(),
+  };
+  const out = editingHost
+    ? await api("PATCH", "/v1/hosts/" + encodeURIComponent(editingHost), body)
+    : await api("POST", "/v1/hosts", body);
+  if (out.status === 200 || out.status === 201) {
+    if (out.body.token) showHostToken(name, out.body.token);
+    else {
+      el("token").textContent = `saved host ${name}`;
+    }
+    resetHostForm();
+    refresh();
+  } else {
+    el("token").textContent = `host error ${out.status}: ${JSON.stringify(out.body)}`;
+  }
+}
+
+async function hostAction(action, name) {
+  if (action === "edit") return editHost(name);
+  if (action === "remove") {
+    if (!window.confirm(`Remove host ${name}? Pending jobs will be requeued.`)) return;
+    const out = await api("DELETE", "/v1/hosts/" + encodeURIComponent(name));
+    el("token").textContent = out.status === 200
+      ? `removed host ${name}`
+      : `host error ${out.status}: ${JSON.stringify(out.body)}`;
+    refresh();
+    return;
+  }
+  if (action === "rotate") {
+    const out = await api("POST", "/v1/hosts/" + encodeURIComponent(name) + "/rotate");
+    if (out.status === 200) showHostToken(name, out.body.token);
+    else el("token").textContent = `host error ${out.status}: ${JSON.stringify(out.body)}`;
+    refresh();
+    return;
+  }
+  await act("POST", "/v1/hosts/" + encodeURIComponent(name) + "/" + action);
+}
+
+let refreshing = false;
+async function refresh() {
+  if (refreshing || document.hidden) return;
+  refreshing = true;
+  try {
+    const res = await fetch("/v1/status", { headers: authHeaders() });
+    if (res.status === 401) {
+      el("log").textContent = "unauthorized — paste the client token in the header field";
+      return;
+    }
+    const st = await res.json();
+    el("ts").textContent = new Date().toLocaleTimeString();
+    el("chips").innerHTML = Object.entries(st.by_state || {}).map(
+      ([k, v]) => `<span class="chip">${esc(k)} <b>${v}</b></span>`).join("") || '<span class="muted">no jobs</span>';
+    const jobsRes = await fetch(`/v1/jobs?sort=${sortKey}&order=${sortDir}`, { headers: authHeaders() });
+    if (jobsRes.status === 401) {
+      el("log").textContent = "unauthorized — paste the client token in the header field";
+      return;
+    }
+    const jobs = (await jobsRes.json()).jobs || [];
+    el("jobcount").textContent = jobs.length > 40 ? `showing 40 of ${jobs.length}` : "";
+    el("jobs").innerHTML = jobs.slice(0, 40).map((j) => {
+      const terminal = ["done", "failed", "cancelled"].includes(j.state);
+      const button = terminal
+        ? `<button onclick="act('POST','/v1/jobs/${j.id}/retry')">retry</button>`
+        : j.state === "local"
+          ? '<span class="muted" title="runs on the requester">local</span>'
+          : `<button onclick="act('DELETE','/v1/jobs/${j.id}')">cancel</button>`;
+      const ts = j.test_summary;
+      const tests = ts
+        ? `<td class="${ts.failures + ts.errors ? "failed" : "done"}" title="${esc((ts.failed || []).join(", "))}">${ts.passed}/${ts.tests}</td>`
+        : "<td>—</td>";
+      const artifact = (j.artifacts || []).length
+        ? ` <button onclick="downloadArtifact('${j.id}')">artifact</button>` : "";
+      return `<tr><td title="${esc(j.id)}">${esc(j.id)}</td><td>${esc(j.repo)}</td>
+        <td class="progress-cell">${progressHtml(j)}</td><td>${esc(j.host || "—")}</td>
+        <td title="${esc(fullTime(j.created))}">${esc(fmtTime(j.created))}</td>
+        <td title="${terminal ? "Run duration for finished jobs" : "Time since added (live)"}">${esc(fmtElapsed(j.elapsed))}</td>
+        ${tests}<td>${esc(j.exit_code ?? "—")}</td><td>${j.cache_hit ? "yes" : "no"}</td>
+        <td><button onclick="showLogs('${j.id}')">logs</button> ${button}${artifact}</td></tr>`;
+    }).join("");
+    const hostsRes = await fetch("/v1/hosts", { headers: authHeaders() });
+    if (hostsRes.status === 401) return;
+    const hosts = (await hostsRes.json()).hosts || [];
+    hostCache = hosts;
+    el("hosts").innerHTML = hosts.map((h) => {
+      const action = h.status === "draining" ? "undrain" : "drain";
+      return `<tr><td>${esc(h.name)}</td><td title="${esc(h.ssh_host || "")}">${esc(h.ssh_host || "—")}</td>
+        <td>${esc((h.labels || []).join(","))}</td><td>${h.slots}</td><td>${h.uid}</td>
+        <td>${esc(h.status)}</td>
+        <td><button data-host-action="edit" data-host="${esc(h.name)}">edit</button>
+        <button data-host-action="${action}" data-host="${esc(h.name)}">${action}</button>
+        <button data-host-action="rotate" data-host="${esc(h.name)}">rotate</button>
+        <button data-host-action="remove" data-host="${esc(h.name)}">remove</button></td></tr>`;
+    }).join("");
+    for (const button of el("hosts").querySelectorAll("button[data-host-action]")) {
+      button.onclick = () => hostAction(button.dataset.hostAction, button.dataset.host);
+    }
+  } catch (err) {
+    el("log").textContent = "manager unreachable: " + err;
+  } finally {
+    refreshing = false;
+  }
+}
+
+el("hadd").onclick = saveHost;
+el("hcancel").onclick = resetHostForm;
+
+el("tok").value = token();
+el("tok").onchange = (event) => { localStorage.setItem("dispatch_token", event.target.value.trim()); refresh(); };
+renderSortArrows();
+refresh();
+document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>

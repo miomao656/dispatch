@@ -1,0 +1,297 @@
+"""SQLite persistence for jobs and hosts."""
+import json
+import sqlite3
+import threading
+import time
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS hosts (
+  name TEXT PRIMARY KEY,
+  ssh_host TEXT NOT NULL DEFAULT '',
+  labels TEXT NOT NULL,
+  slots INTEGER NOT NULL,
+  token TEXT NOT NULL,
+  uid INTEGER NOT NULL DEFAULT 1000,
+  workspace_root TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'ready',
+  last_seen REAL NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS jobs (
+  id TEXT PRIMARY KEY,
+  repo TEXT NOT NULL,
+  cmd TEXT NOT NULL,
+  image TEXT NOT NULL,
+  needs TEXT NOT NULL,
+  requested TEXT NOT NULL,
+  requested_host TEXT NOT NULL DEFAULT '',
+  tree_id TEXT NOT NULL,
+  caches TEXT NOT NULL,
+  artifact_patterns TEXT NOT NULL DEFAULT '[]',
+  artifacts TEXT NOT NULL DEFAULT '[]',
+  test_summary TEXT,
+  idempotency_key TEXT NOT NULL DEFAULT '',
+  cpus REAL,
+  memory_mb INTEGER,
+  state TEXT NOT NULL,
+  host TEXT,
+  ssh_host TEXT NOT NULL DEFAULT '',
+  workspace TEXT,
+  exit_code INTEGER,
+  duration REAL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  cache_hit INTEGER NOT NULL DEFAULT 0,
+  timeout_s INTEGER NOT NULL DEFAULT 600,
+  created REAL NOT NULL,
+  updated REAL NOT NULL,
+  synced_at REAL,
+  started_at REAL,
+  finished_at REAL,
+  lease_until REAL NOT NULL DEFAULT 0,
+  logs TEXT NOT NULL DEFAULT '',
+  error TEXT
+);
+CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state);
+CREATE INDEX IF NOT EXISTS jobs_host ON jobs(host);
+"""
+
+TERMINAL = ("done", "failed", "cancelled")
+
+
+def _dict(row):
+    return dict(row) if row is not None else None
+
+
+class Store:
+    """Thin, thread-safe wrapper around one SQLite connection."""
+
+    def __init__(self, path=":memory:"):
+        self._lock = threading.Lock()
+        self._db = sqlite3.connect(path, check_same_thread=False)
+        self._db.row_factory = sqlite3.Row
+        self._db.execute("PRAGMA journal_mode=WAL")
+        self._db.executescript(SCHEMA)
+        self._db.commit()
+        self._migrate()
+
+    def _migrate(self):
+        """Additive migrations for databases created by older versions."""
+        with self._lock:
+            cols = {row[1] for row in self._db.execute("PRAGMA table_info(hosts)")}
+            if "ssh_host" not in cols:
+                self._db.execute(
+                    "ALTER TABLE hosts ADD COLUMN ssh_host TEXT NOT NULL DEFAULT ''")
+                self._db.execute("UPDATE hosts SET ssh_host=name WHERE ssh_host=''")
+                self._db.commit()
+            if "workspace_root" not in cols:
+                self._db.execute(
+                    "ALTER TABLE hosts ADD COLUMN workspace_root TEXT NOT NULL DEFAULT ''")
+                self._db.commit()
+            job_cols = {row[1] for row in self._db.execute("PRAGMA table_info(jobs)")}
+            if "ssh_host" not in job_cols:
+                self._db.execute(
+                    "ALTER TABLE jobs ADD COLUMN ssh_host TEXT NOT NULL DEFAULT ''")
+                self._db.execute(
+                    "UPDATE jobs SET ssh_host=host WHERE ssh_host='' AND host IS NOT NULL")
+                self._db.commit()
+            if "requested_host" not in job_cols:
+                self._db.execute(
+                    "ALTER TABLE jobs ADD COLUMN requested_host TEXT NOT NULL DEFAULT ''")
+                self._db.commit()
+            for name, ddl in (
+                ("artifact_patterns", "TEXT NOT NULL DEFAULT '[]'"),
+                ("artifacts", "TEXT NOT NULL DEFAULT '[]'"),
+                ("test_summary", "TEXT"),
+                ("idempotency_key", "TEXT NOT NULL DEFAULT ''"),
+                ("cpus", "REAL"),
+                ("memory_mb", "INTEGER"),
+                ("synced_at", "REAL"),
+                ("started_at", "REAL"),
+                ("finished_at", "REAL"),
+            ):
+                if name not in job_cols:
+                    self._db.execute("ALTER TABLE jobs ADD COLUMN %s %s" % (name, ddl))
+            self._db.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS jobs_idempotency "
+                "ON jobs(idempotency_key) WHERE idempotency_key != ''")
+            self._db.commit()
+
+    def _write(self, sql, args=()):
+        with self._lock:
+            cur = self._db.execute(sql, args)
+            self._db.commit()
+            return cur
+
+    def _read(self, sql, args=()):
+        with self._lock:
+            return [_dict(r) for r in self._db.execute(sql, args)]
+
+    # -- hosts ---------------------------------------------------------
+    def add_host(self, name, labels, slots, token, uid=1000, workspace_root="",
+                 ssh_host=""):
+        labels_json = json.dumps(sorted(set(labels)))
+        try:
+            self._write(
+                "INSERT INTO hosts(name, ssh_host, labels, slots, token, uid, workspace_root) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (name, ssh_host or name, labels_json, int(slots), token, int(uid),
+                 workspace_root or ""))
+        except sqlite3.IntegrityError:
+            raise ValueError("host %r already exists" % name)
+        return self.get_host(name)
+
+    def get_host(self, name):
+        rows = self._read("SELECT * FROM hosts WHERE name=?", (name,))
+        return rows[0] if rows else None
+
+    def list_hosts(self):
+        return self._read("SELECT * FROM hosts ORDER BY name")
+
+    def set_host_token(self, name, token):
+        self._write("UPDATE hosts SET token=? WHERE name=?", (token, name))
+        return self.get_host(name)
+
+    def update_host(self, name, **fields):
+        allowed = {"ssh_host", "labels", "slots", "uid", "workspace_root"}
+        bad = set(fields) - allowed
+        if bad:
+            raise ValueError("cannot update %s" % sorted(bad))
+        if not fields:
+            return self.get_host(name)
+        if "labels" in fields:
+            fields["labels"] = json.dumps(sorted(set(fields["labels"])))
+        sets = ",".join("%s=?" % key for key in fields)
+        args = list(fields.values()) + [name]
+        self._write("UPDATE hosts SET %s WHERE name=?" % sets, args)
+        return self.get_host(name)
+
+    def delete_host(self, name):
+        self._write("DELETE FROM hosts WHERE name=?", (name,))
+        return True
+
+    def set_host_status(self, name, status):
+        if status not in ("ready", "draining"):
+            raise ValueError("bad host status %r" % status)
+        self._write("UPDATE hosts SET status=? WHERE name=?", (status, name))
+        return self.get_host(name)
+
+    def touch_host(self, name, now, workspace_root=None):
+        if workspace_root:
+            self._write("UPDATE hosts SET last_seen=?, workspace_root=? WHERE name=?",
+                        (now, workspace_root, name))
+        else:
+            self._write("UPDATE hosts SET last_seen=? WHERE name=?", (now, name))
+
+    # -- jobs ----------------------------------------------------------
+    def create_job(self, job):
+        now = time.time()
+        job = dict(job)
+        defaults = {"needs": "[]", "requested": "auto", "requested_host": "",
+                    "tree_id": "", "caches": "[]", "artifact_patterns": "[]",
+                    "artifacts": "[]", "test_summary": None, "idempotency_key": "",
+                    "cpus": None, "memory_mb": None,
+                    "state": "queued", "host": None, "ssh_host": "",
+                    "workspace": None, "timeout_s": 600,
+                    "created": now, "updated": now, "synced_at": None,
+                    "started_at": None, "finished_at": None,
+                    "lease_until": 0, "attempts": 0,
+                    "cache_hit": 0, "exit_code": None, "duration": None, "logs": "",
+                    "error": None}
+        for key, value in defaults.items():
+            job.setdefault(key, value)
+        cols = ("id", "repo", "cmd", "image", "needs", "requested", "requested_host",
+                "tree_id", "caches", "artifact_patterns", "artifacts", "test_summary",
+                "idempotency_key", "cpus", "memory_mb",
+                "state", "host", "ssh_host", "workspace", "timeout_s", "created",
+                "updated", "synced_at", "started_at", "finished_at", "lease_until",
+                "attempts", "cache_hit", "exit_code", "duration", "logs", "error")
+        values = [job.get(c) for c in cols]
+        placeholders = ",".join("?" for _ in cols)
+        self._write("INSERT INTO jobs(%s) VALUES(%s)" % (",".join(cols), placeholders), values)
+        return self.get_job(job["id"])
+
+    def get_job(self, job_id):
+        rows = self._read("SELECT * FROM jobs WHERE id=?", (job_id,))
+        return rows[0] if rows else None
+
+    def list_jobs(self):
+        return self._read("SELECT * FROM jobs ORDER BY created")
+
+    def update_job(self, job_id, **fields):
+        if not fields:
+            return self.get_job(job_id)
+        allowed = {"state", "host", "ssh_host", "workspace", "exit_code", "duration",
+                   "attempts", "cache_hit", "lease_until", "logs", "error", "updated",
+                   "tree_id", "artifacts", "test_summary", "idempotency_key", "synced_at",
+                   "started_at", "finished_at"}
+        bad = set(fields) - allowed
+        if bad:
+            raise ValueError("cannot update %s" % sorted(bad))
+        sets = ",".join("%s=?" % k for k in fields)
+        args = list(fields.values()) + [job_id]
+        self._write("UPDATE jobs SET %s WHERE id=?" % sets, args)
+        return self.get_job(job_id)
+
+    def running_count(self, host):
+        rows = self._read("SELECT COUNT(*) AS n FROM jobs WHERE host=? AND state='running'", (host,))
+        return int(rows[0]["n"])
+
+    def find_idempotent(self, key):
+        if not key:
+            return None
+        rows = self._read("SELECT * FROM jobs WHERE idempotency_key=?", (key,))
+        return rows[0] if rows else None
+
+    def find_cache(self, tree_id, cmd_json, image, needs_json, now, ttl, repo):
+        rows = self._read(
+            "SELECT * FROM jobs WHERE repo=? AND tree_id=? AND cmd=? AND image=? "
+            "AND needs=? "
+            "AND exit_code=0 AND state='done' AND updated >= ? ORDER BY updated DESC LIMIT 1",
+            (repo, tree_id, cmd_json, image, needs_json, now - ttl))
+        return rows[0] if rows else None
+
+    def claim_ready(self, job_id, host, now, ttl):
+        """Atomically move a ready job to running; True when this caller won the race."""
+        cur = self._write(
+            "UPDATE jobs SET state='running', lease_until=?, updated=?, started_at=? "
+            "WHERE id=? AND state='ready'",
+            (now + ttl, now, now, job_id))
+        return cur.rowcount == 1
+
+    def assign_queued(self, job_id, host, workspace, now, ssh_host=""):
+        cur = self._write(
+            "UPDATE jobs SET state='pending_sync', host=?, ssh_host=?, workspace=?, "
+            "updated=?, synced_at=NULL, started_at=NULL "
+            "WHERE id=? AND state='queued'",
+            (host, ssh_host or host, workspace, now, job_id))
+        return cur.rowcount == 1
+
+    def update_job_cas(self, job_id, expected, fields, now):
+        """Update only if the row still matches *expected* (compare-and-set)."""
+        allowed = {"state", "host", "ssh_host", "workspace", "exit_code", "duration",
+                   "attempts", "cache_hit", "lease_until", "logs", "error", "updated",
+                   "tree_id", "artifacts", "test_summary", "idempotency_key", "synced_at",
+                   "started_at", "finished_at"}
+        bad = set(fields) - allowed
+        if bad:
+            raise ValueError("cannot update %s" % sorted(bad))
+        clauses = ["id=?"]
+        args = [job_id]
+        for key, value in expected.items():
+            clauses.append("%s=?" % key)
+            args.append(value)
+        updates = dict(fields)
+        updates["updated"] = now
+        sets = ",".join("%s=?" % key for key in updates)
+        cur = self._write("UPDATE jobs SET %s WHERE %s" % (sets, " AND ".join(clauses)),
+                          list(updates.values()) + args)
+        return self.get_job(job_id) if cur.rowcount == 1 else None
+
+    def purge_terminal(self, before):
+        cur = self._write(
+            "DELETE FROM jobs WHERE state IN ('done','failed','cancelled') AND updated < ?",
+            (before,))
+        return cur.rowcount
+
+    def close(self):
+        with self._lock:
+            self._db.close()

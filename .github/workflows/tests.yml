@@ -1,0 +1,40 @@
+name: tests
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python-version: "3.9"      # 3.9 is only offered on the older runner image
+            os: ubuntu-22.04
+          - python-version: "3.13"
+            os: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: install
+        run: python -m pip install -e ".[dev]"
+      - name: test (coverage gate 95%)
+        run: python -m pytest
+      - name: build
+        run: |
+          python -m pip install build
+          python -m build --wheel --sdist
+          python -m pip install dist/*.whl
+          dispatch --help >/dev/null
+          rm -rf /tmp/dispatch-sdist && mkdir -p /tmp/dispatch-sdist
+          tar -xzf dist/*.tar.gz -C /tmp/dispatch-sdist
+          (cd /tmp/dispatch-sdist/dispatch-* && python -m pytest -q --no-cov)

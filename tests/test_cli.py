@@ -1,0 +1,509 @@
+import io
+import json
+import base64
+import os
+import shlex
+import subprocess
+import tarfile
+import urllib.error
+from types import SimpleNamespace
+
+import pytest
+
+from dispatch import cli
+from dispatch import runner as runner_mod
+
+
+class FakeClient:
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.calls = []
+
+    def __call__(self, method, path, body=None):
+        self.calls.append((method, path, body))
+        return self.replies.pop(0)
+
+
+def run_args(**over):
+    base = {"repo": "/tmp/repo", "image": "img", "host": None, "needs": "linux",
+            "where": "auto", "timeout": 60, "cache": [], "cmd": ["pytest", "-q"],
+            "artifact": [], "idempotency_key": None, "cpus": None, "memory_mb": None}
+    base.update(over)
+    return SimpleNamespace(**base)
+
+
+def test_tree_id_is_stable(tmp_path):
+    first = cli.tree_id(str(tmp_path))
+    assert first == cli.tree_id(str(tmp_path)) and len(first) == 16
+
+
+def test_tree_id_includes_staged_and_untracked_content(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args):
+        subprocess.run(["git", "-C", str(repo)] + list(args), check=True,
+                       capture_output=True, text=True)
+
+    git("init", "-q")
+    git("config", "user.email", "a@b.c")
+    git("config", "user.name", "a")
+    (repo / "tracked.txt").write_text("one\n")
+    git("add", "tracked.txt")
+    git("commit", "-qm", "init")
+    first = cli.tree_id(str(repo))
+    (repo / "tracked.txt").write_text("two\n")
+    staged_two = cli.tree_id(str(repo))
+    git("add", "tracked.txt")
+    assert cli.tree_id(str(repo)) != first
+    (repo / "tracked.txt").write_text("three\n")
+    git("add", "tracked.txt")
+    assert cli.tree_id(str(repo)) != staged_two
+    (repo / "untracked.txt").write_text("x")
+    untracked_x = cli.tree_id(str(repo))
+    (repo / "untracked.txt").write_text("yyyy")
+    assert cli.tree_id(str(repo)) != untracked_x
+    os.symlink("missing-target", repo / "dangling")
+    assert cli.tree_id(str(repo)) != untracked_x  # unreadable untracked path is hashed safely
+    (repo / "build").mkdir()
+    (repo / "build" / "ignored.txt").write_text("build output")
+    before_excluded = cli.tree_id(str(repo))
+    (repo / "build" / "ignored.txt").write_text("changed")
+    assert cli.tree_id(str(repo)) == before_excluded
+
+
+def test_shell_command_preserves_argv_boundaries():
+    assert runner_mod.shell_command("echo hi") == "echo hi"
+    assert runner_mod.shell_command(["echo"]) == "echo"
+    argv = ["python3", "-c", "print('a b')"]
+    assert shlex.split(runner_mod.shell_command(argv)) == argv
+
+
+def test_http_json_success(monkeypatch):
+    class Response:
+        status = 200
+
+        def read(self):
+            return b'{"ok": true}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(cli.urllib.request, "urlopen", lambda request, timeout: Response())
+    assert cli.http_json("GET", "http://x/v1/status") == (200, {"ok": True})
+
+
+def test_http_json_http_error(monkeypatch):
+    def boom(request, timeout):
+        raise urllib.error.HTTPError("u", 404, "nf", {}, io.BytesIO(b'{"error": "nope"}'))
+
+    monkeypatch.setattr(cli.urllib.request, "urlopen", boom)
+    assert cli.http_json("GET", "http://x/v1/jobs/1") == (404, {"error": "nope"})
+
+
+def _fake_subprocess(rsync=True, rsync_rc=0, tar_rc=0):
+    calls = []
+
+    def fake(cmd, **kwargs):
+        calls.append(cmd)
+        if isinstance(cmd, list) and cmd[0] == "ssh":
+            if any("command -v rsync" in str(part) for part in cmd):
+                return SimpleNamespace(returncode=0 if rsync else 1)
+            return SimpleNamespace(returncode=0)
+        if isinstance(cmd, list) and cmd[0] == "rsync":
+            return SimpleNamespace(returncode=rsync_rc,
+                                   stdout="Total transferred file size: 123 B\n" if rsync_rc == 0 else "",
+                                   stderr="rsync boom")
+        return SimpleNamespace(returncode=tar_rc, stdout="", stderr="tar boom")
+
+    return fake, calls
+
+
+def test_sync_tree_with_rsync(monkeypatch):
+    fake, calls = _fake_subprocess()
+    monkeypatch.setattr(runner_mod.subprocess, "run", fake)
+    assert cli.sync_tree("/src", "worker-c", "/ws/job") == "123 B"
+    rsync_calls = [c for c in calls if isinstance(c, list) and c[0] == "rsync"]
+    assert rsync_calls and "--no-owner" in rsync_calls[0] and "--no-group" in rsync_calls[0]
+
+
+def test_sync_tree_rsync_failure(monkeypatch):
+    fake, _ = _fake_subprocess(rsync_rc=1)
+    monkeypatch.setattr(runner_mod.subprocess, "run", fake)
+    with pytest.raises(RuntimeError):
+        cli.sync_tree("/src", "worker-c", "/ws/job")
+
+
+def test_sync_tree_tar_fallback(monkeypatch):
+    fake, calls = _fake_subprocess(rsync=False)
+    monkeypatch.setattr(runner_mod.subprocess, "run", fake)
+    assert cli.sync_tree("/src", "worker-c", "/ws/job") == "tar stream"
+    tar_calls = [c for c in calls if isinstance(c, str) and c.startswith("tar")]
+    assert tar_calls and "--no-same-owner" in tar_calls[0]
+
+
+def test_sync_tree_tar_failure(monkeypatch):
+    fake, _ = _fake_subprocess(rsync=False, tar_rc=1)
+    monkeypatch.setattr(runner_mod.subprocess, "run", fake)
+    with pytest.raises(RuntimeError):
+        cli.sync_tree("/src", "worker-c", "/ws/job")
+
+
+def test_run_cache_hit_returns_cached_result():
+    client = FakeClient([(202, {"id": "bld-1", "cache_hit": True, "exit_code": 0,
+                                "state": "done", "logs": "51 passed"})])
+    assert cli.cmd_run(run_args(), client) == 0
+
+
+def test_run_local_job_reports_result():
+    client = FakeClient([(202, {"id": "bld-1", "state": "local", "cache_hit": False}),
+                         (200, {}),
+                         (200, {"id": "bld-1", "state": "done", "exit_code": 0,
+                                "cache_hit": False, "attempts": 0, "logs": ""})])
+    local = lambda cmd, cwd=None: SimpleNamespace(returncode=0)
+    assert cli.cmd_run(run_args(needs="darwin"), client, local_runner=local) == 0
+    assert any(path.endswith("/local-result") for _, path, _ in client.calls)
+
+
+def test_run_local_failure_exit_code():
+    client = FakeClient([(202, {"id": "bld-1", "state": "local", "cache_hit": False}),
+                         (200, {}),
+                         (200, {"id": "bld-1", "state": "failed", "exit_code": 1,
+                                "cache_hit": False, "attempts": 0, "logs": ""})])
+    local = lambda cmd, cwd=None: SimpleNamespace(returncode=1)
+    assert cli.cmd_run(run_args(), client, local_runner=local) == 1
+
+
+def test_run_remote_job_syncs_then_waits(monkeypatch):
+    client = FakeClient([(202, {"id": "bld-1", "state": "pending_sync", "host": "worker-c",
+                                "workspace": "/ws/bld-1", "cache_hit": False}),
+                         (200, {})])
+    monkeypatch.setattr(cli, "sync_tree", lambda src, host, ws: "rsync")
+    monkeypatch.setattr(cli, "_wait", lambda client_, job_id, timeout: {
+        "id": job_id, "state": "done", "exit_code": 0, "cache_hit": False,
+        "attempts": 0, "logs": "ok"})
+    assert cli.cmd_run(run_args(), client) == 0
+    assert client.calls[1][1].endswith("/ready")
+
+
+def test_run_passes_host_constraint_and_syncs_to_placed_host(monkeypatch):
+    client = FakeClient([(202, {"id": "bld-1", "state": "pending_sync", "host": "worker-c",
+                                "workspace": "/ws/bld-1", "cache_hit": False}),
+                         (200, {})])
+    seen = {}
+    monkeypatch.setattr(cli, "sync_tree",
+                        lambda src, host, ws: seen.update(host=host, ws=ws) or "rsync")
+    monkeypatch.setattr(cli, "_wait", lambda client_, job_id, timeout: {
+        "id": job_id, "state": "done", "exit_code": 0, "cache_hit": False,
+        "attempts": 0, "logs": "ok"})
+    assert cli.cmd_run(run_args(host="worker-c"), client) == 0
+    assert client.calls[0][2]["host"] == "worker-c"
+    assert seen == {"host": "worker-c", "ws": "/ws/bld-1"}
+
+
+def test_run_uses_host_ssh_target_for_sync(monkeypatch):
+    client = FakeClient([(202, {"id": "bld-1", "state": "pending_sync", "host": "worker-b",
+                                "ssh_host": "user@worker-b.example.ts.net",
+                                "workspace": "/ws/bld-1", "cache_hit": False}),
+                         (200, {})])
+    seen = {}
+    monkeypatch.setattr(cli, "sync_tree",
+                        lambda src, host, ws: seen.update(host=host, ws=ws) or "rsync")
+    monkeypatch.setattr(cli, "_wait", lambda client_, job_id, timeout: {
+        "id": job_id, "state": "done", "exit_code": 0, "cache_hit": False,
+        "attempts": 0, "logs": "ok"})
+    assert cli.cmd_run(run_args(host="worker-b"), client) == 0
+    assert seen == {"host": "user@worker-b.example.ts.net", "ws": "/ws/bld-1"}
+
+
+def test_run_passes_new_job_options():
+    client = FakeClient([(202, {"id": "bld-1", "state": "done", "cache_hit": False,
+                                "exit_code": 0})])
+    job, status = runner_mod.run_job(
+        client, "/tmp/r", ["x"], "img", artifacts=["junit.xml"],
+        idempotency_key="key", cpus=1.5, memory_mb=512)
+    assert status == 202 and job["id"] == "bld-1"
+    spec = client.calls[0][2]
+    assert spec["artifacts"] == ["junit.xml"] and spec["idempotency_key"] == "key"
+    assert spec["cpus"] == 1.5 and spec["memory_mb"] == 512
+
+
+def test_run_local_job_timeout_reports_124(monkeypatch):
+    client = FakeClient([(202, {"id": "bld-1", "state": "local", "cache_hit": False}),
+                         (200, {}),
+                         (200, {"id": "bld-1", "state": "done", "exit_code": 124,
+                                "cache_hit": False, "attempts": 0, "logs": ""})])
+
+    def boom(*args, **kwargs):
+        raise runner_mod.subprocess.TimeoutExpired(["sh"], 1)
+
+    monkeypatch.setattr(runner_mod, "_local_shell", boom)
+    job, status = runner_mod.run_job(client, "/tmp/r", ["x"], "img", timeout=1)
+    assert status == 202 and job["exit_code"] == 124
+    body = client.calls[1][2]
+    assert body["exit"] == 124 and "timed out" in body["logs"]
+
+
+def test_run_local_busy_reports_124(monkeypatch):
+    client = FakeClient([(202, {"id": "bld-1", "state": "local", "cache_hit": False}),
+                         (200, {}),
+                         (200, {"id": "bld-1", "state": "done", "exit_code": 124,
+                                "cache_hit": False, "attempts": 0, "logs": ""})])
+    monkeypatch.setattr(runner_mod, "_acquire_local_slot", lambda timeout: None)
+    job, status = runner_mod.run_job(client, "/tmp/r", ["x"], "img", timeout=1)
+    assert status == 202 and job["exit_code"] == 124
+    body = client.calls[1][2]
+    assert body["exit"] == 124 and "local fallback busy" in body["logs"]
+
+
+def test_local_slots_cap_concurrency(monkeypatch, tmp_path):
+    monkeypatch.setenv("DISPATCH_LOCAL_LOCK_DIR", str(tmp_path))
+    monkeypatch.setenv("DISPATCH_LOCAL_SLOTS", "1")
+    first = runner_mod._acquire_local_slot(0.01)
+    assert first is not None
+    assert runner_mod._acquire_local_slot(0.01) is None
+    runner_mod._release_local_slot(first)
+    second = runner_mod._acquire_local_slot(0.01)
+    assert second is not None
+    runner_mod._release_local_slot(second)
+    monkeypatch.setenv("DISPATCH_LOCAL_SLOTS", "not-a-number")
+    third = runner_mod._acquire_local_slot(0.01)
+    assert third is not None
+    runner_mod._release_local_slot(third)
+
+
+def test_run_local_job_uploads_artifacts(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "junit.xml").write_text("<testsuite tests='1'/>")
+    client = FakeClient([(202, {"id": "bld-1", "state": "local", "cache_hit": False}),
+                         (200, {}),
+                         (200, {}),
+                         (200, {"id": "bld-1", "state": "done", "exit_code": 0,
+                                "cache_hit": False, "attempts": 0, "logs": ""})])
+    local = lambda cmd, cwd=None: SimpleNamespace(returncode=0)
+    job, status = runner_mod.run_job(client, str(repo), ["x"], "img",
+                                     artifacts=["junit.xml"], local_runner=local)
+    assert status == 202 and job["state"] == "done"
+    artifact_call = [call for call in client.calls if call[1].endswith("/local-artifact")]
+    assert len(artifact_call) == 1
+    raw = base64.b64decode(artifact_call[0][2]["data"])
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as archive:
+        assert archive.getnames() == ["junit.xml"]
+
+
+def test_run_local_job_artifact_failure_is_logged(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    client = FakeClient([(202, {"id": "bld-1", "state": "local", "cache_hit": False}),
+                         (200, {}),
+                         (200, {"id": "bld-1", "state": "done", "exit_code": 0,
+                                "cache_hit": False, "attempts": 0, "logs": ""})])
+    local = lambda cmd, cwd=None: SimpleNamespace(returncode=0)
+    runner_mod.run_job(client, str(repo), ["x"], "img", artifacts=["/abs"],
+                       local_runner=local)
+    body = client.calls[1][2]
+    assert "local artifact failed" in body["logs"]
+
+
+def test_run_follows_requeued_job_to_new_worker(monkeypatch):
+    client = FakeClient([(202, {"id": "bld-1", "state": "pending_sync", "host": "worker-c",
+                                "workspace": "/ws/worker-c", "cache_hit": False}),
+                         (200, {}),
+                         (200, {})])
+    syncs, waits = [], []
+    responses = [
+        {"id": "bld-1", "state": "pending_sync", "host": "worker-a",
+         "ssh_host": "user@worker-a", "workspace": "/ws/worker-a"},
+        {"id": "bld-1", "state": "done", "exit_code": 0, "cache_hit": False,
+         "attempts": 1, "logs": "ok"},
+    ]
+
+    def wait(client_, job_id, timeout):
+        waits.append((client_, job_id, timeout))
+        return responses.pop(0)
+
+    job, status = runner_mod.run_job(
+        client, "/tmp/r", ["x"], "img",
+        sync=lambda src, host, ws: syncs.append((host, ws)) or "rsync",
+        wait=wait, tree=lambda repo: "tree")
+    assert status == 202 and job["state"] == "done"
+    assert syncs == [("worker-c", "/ws/worker-c"), ("user@worker-a", "/ws/worker-a")]
+    assert len(waits) == 2
+    assert sum(call[1].endswith("/ready") for call in client.calls) == 2
+
+
+def test_wait_job_stops_on_requeue_or_local():
+    jobs = [{"state": "running"}, {"state": "pending_sync"}, {"state": "local"}]
+    clock = {"now": 0.0}
+    seen = []
+
+    calls = {"n": 0}
+
+    def fake_http(method, path):
+        state = jobs[min(calls["n"], len(jobs) - 1)]["state"]
+        calls["n"] += 1
+        seen.append(state)
+        return 200, {"state": state}
+
+    def tick(seconds):
+        clock["now"] += seconds
+
+    # First poll is "running"; it sleeps, then returns the requeue state.
+    assert runner_mod.wait_job(fake_http, "bld-1", 10, interval=1,
+                               sleep=tick, clock=lambda: clock["now"])["state"] == "pending_sync"
+    assert seen == ["running", "pending_sync"]
+    assert runner_mod.wait_job(fake_http, "bld-1", 10, interval=1,
+                               sleep=tick, clock=lambda: clock["now"])["state"] == "local"
+
+
+def test_run_job_returns_when_overall_deadline_expires():
+    client = FakeClient([(202, {"id": "bld-1", "state": "running", "host": "worker-c",
+                                "cache_hit": False})])
+    ticks = iter([0.0, 1000.0])
+    job, status = runner_mod.run_job(
+        client, "/tmp/r", ["x"], "img", timeout=1, tree=lambda repo: "t",
+        clock=lambda: next(ticks))
+    assert status == 202 and job["state"] == "running"
+    assert job["_placement"] == "worker-c"
+
+
+def test_cmd_run_exit_status_and_local_placement(capsys):
+    client = FakeClient([(202, {"id": "bld-1", "state": "local", "cache_hit": False}),
+                         (200, {}),
+                         (200, {"id": "bld-1", "state": "done", "exit_code": 0,
+                                "cache_hit": False, "attempts": 0, "logs": ""})])
+    assert cli.cmd_run(run_args(needs="darwin"), client,
+                       local_runner=lambda cmd, cwd=None: SimpleNamespace(returncode=0)) == 0
+    assert "placement=local" in capsys.readouterr().out
+    for state, code in (("failed", None), ("cancelled", None), ("failed", 7)):
+        job = {"id": "bld-x", "state": state, "exit_code": code, "cache_hit": False,
+               "attempts": 1, "logs": ""}
+        rc = cli.cmd_run(run_args(), None, run_job_fn=lambda *a, **k: (job, 202))
+        assert rc == (7 if code == 7 else 1)
+
+
+def test_run_rejected_submission_returns_2(capsys):
+    client = FakeClient([(400, {"error": "nope"})])
+    assert cli.cmd_run(run_args(), client) == 2
+    assert "nope" in capsys.readouterr().err
+
+
+def test_main_dispatches_simple_commands(capsys):
+    client = FakeClient([
+        (200, {"id": "bld-1", "state": "done", "logs": "log text"}),
+        (200, {"id": "bld-1", "state": "done", "logs": "log text"}),
+        (200, {"state": "cancelled"}),
+        (409, {"error": "job already done"}),
+        (200, {"state": "queued"}),
+        (200, {"status": "draining"}),
+        (200, {"status": "ready"}),
+        (200, {"hosts": [{"name": "worker-c"}]}),
+        (201, {"name": "worker-a", "token": "tok"}),
+        (409, {"error": "exists"}),
+    ])
+    assert cli.main(["status", "bld-1"], client=client) == 0
+    assert cli.main(["logs", "bld-1"], client=client) == 0
+    assert cli.main(["cancel", "bld-1"], client=client) == 0
+    assert cli.main(["cancel", "bld-1"], client=client) == 1
+    assert cli.main(["retry", "bld-1"], client=client) == 0
+    assert cli.main(["drain", "worker-c"], client=client) == 0
+    assert cli.main(["undrain", "worker-c"], client=client) == 0
+    assert cli.main(["hosts"], client=client) == 0
+    assert cli.main(["host-add", "worker-a", "--slots", "2"], client=client) == 0
+    assert cli.main(["host-add", "worker-a"], client=client) == 1
+    assert "log text" in capsys.readouterr().out
+
+
+def test_main_run_delegates(monkeypatch):
+    monkeypatch.setattr(cli, "cmd_run", lambda args, client, runner=None: 7)
+    assert cli.main(["run", "--repo", "/r", "--image", "i", "--", "pytest"], client=lambda *a: None) == 7
+
+
+def test_local_job_uses_shell_for_parity(monkeypatch):
+    seen = {}
+    client = FakeClient([(202, {"id": "bld-1", "state": "local", "cache_hit": False}),
+                         (200, {}),
+                         (200, {"id": "bld-1", "state": "done", "exit_code": 0,
+                                "cache_hit": False, "attempts": 0, "logs": ""})])
+
+    def fake_run(cmd, cwd=None, timeout=None):
+        seen["cmd"] = cmd
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(runner_mod.subprocess, "run", fake_run)
+    cli.cmd_run(run_args(), client)
+    assert seen["cmd"] == ["sh", "-c", "pytest -q"]
+
+
+def test_http_json_returns_text_for_non_json(monkeypatch):
+    class Response:
+        status = 200
+
+        def read(self):
+            return b"dispatch_jobs{state=\"done\"} 1\n"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(cli.urllib.request, "urlopen", lambda request, timeout: Response())
+    status, payload = cli.http_json("GET", "http://x/v1/metrics")
+    assert status == 200 and "dispatch_jobs" in payload
+
+
+def test_http_json_handles_network_and_non_json_errors(monkeypatch):
+    def unreachable(request, timeout):
+        raise urllib.error.URLError("hub down")
+
+    monkeypatch.setattr(cli.urllib.request, "urlopen", unreachable)
+    assert cli.http_json("GET", "http://x") == (0, {"error": "manager unreachable: hub down"})
+
+    def empty_error(request, timeout):
+        raise urllib.error.HTTPError("u", 500, "err", {}, io.BytesIO(b""))
+
+    monkeypatch.setattr(cli.urllib.request, "urlopen", empty_error)
+    assert cli.http_json("GET", "http://x") == (500, {})
+
+    def text_error(request, timeout):
+        raise urllib.error.HTTPError("u", 502, "err", {}, io.BytesIO(b"bad gateway"))
+
+    monkeypatch.setattr(cli.urllib.request, "urlopen", text_error)
+    assert cli.http_json("GET", "http://x") == (502, {"error": "bad gateway"})
+
+
+def test_main_host_admin_and_monitoring(capsys):
+    client = FakeClient([
+        (200, {"jobs": [{"id": "bld-1"}]}),
+        (200, "dispatch_jobs{state=\"done\"} 1"),
+        (200, {"name": "worker-c", "token": "new-token"}),
+        (200, {"ok": True, "removed": "worker-c"}),
+    ])
+    assert cli.main(["jobs"], client=client) == 0
+    assert cli.main(["metrics"], client=client) == 0
+    assert cli.main(["host-rotate", "worker-c"], client=client) == 0
+    assert cli.main(["host-remove", "worker-c"], client=client) == 0
+    out = capsys.readouterr().out
+    assert "bld-1" in out and "dispatch_jobs" in out and "new-token" in out
+
+
+def test_http_json_handles_empty_body(monkeypatch):
+    class Response:
+        status = 204
+
+        def read(self):
+            return b""
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(cli.urllib.request, "urlopen", lambda request, timeout: Response())
+    assert cli.http_json("DELETE", "http://x/v1/jobs/1") == (204, {})

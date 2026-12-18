@@ -1,0 +1,247 @@
+"""Job orchestration shared by the CLI and the MCP bridge.
+
+Submits a job, syncs the tree to whichever host is assigned, waits for the result
+and returns the final job (including its log).
+"""
+import hashlib
+import base64
+import fnmatch
+import os
+import shlex
+import subprocess
+import tempfile
+import time
+
+from .artifacts import collect_artifacts
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - macOS/Linux have fcntl
+    fcntl = None
+
+EXCLUDES = ["node_modules", "target", "build", ".dart_tool", ".gradle", ".venv",
+            "__pycache__", "Pods", ".home", ".cargo", ".cache", ".npm", "dist",
+            "coverage", "keystore", "*.keystore", "*.jks", "local.properties"]
+
+
+def tree_id(path):
+    """Stable short hash of the working tree that will be synced."""
+    def git(*args):
+        try:
+            return subprocess.run(["git", "-C", path] + list(args), capture_output=True,
+                                  text=True, timeout=30).stdout
+        except Exception:
+            return ""
+    raw = (git("rev-parse", "HEAD") + git("diff", "HEAD", "--binary")
+           + git("status", "--porcelain"))
+    digest = hashlib.sha256(raw.encode())
+    untracked = git("ls-files", "--others", "--exclude-standard", "-z")
+    for name in sorted(filter(None, untracked.split("\0"))):
+        if any(fnmatch.fnmatch(part, pattern) for part in name.split("/")
+               for pattern in EXCLUDES):
+            continue
+        digest.update(b"\0" + name.encode())
+        try:
+            with open(os.path.join(path, name), "rb") as fh:
+                for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                    digest.update(chunk)
+        except OSError:
+            digest.update(b"<unreadable>")
+    return digest.hexdigest()[:16]
+
+
+def sync_tree(src, host, workspace):
+    """Push src to host:workspace; ownership is mapped to the worker's user."""
+    subprocess.run(["ssh", host, "mkdir -p " + shlex.quote(workspace)], check=True)
+    has_rsync = subprocess.run(["ssh", host, "command -v rsync"],
+                               capture_output=True).returncode == 0
+    if has_rsync:
+        cmd = ["rsync", "-az", "--delete", "--stats", "--no-owner", "--no-group",
+               "-e", "ssh"]
+        for name in EXCLUDES:
+            cmd += ["--exclude", name]
+        cmd += [src.rstrip("/") + "/", "%s:%s/" % (host, workspace)]
+        done = subprocess.run(cmd, capture_output=True, text=True)
+        if done.returncode != 0:
+            raise RuntimeError("sync failed: " + done.stderr[-400:])
+        for line in done.stdout.splitlines():
+            if line.startswith("Total transferred file size:"):
+                return line.split(":", 1)[1].strip()
+        return "rsync"
+    stream = "tar -C %s -cf - %s . | ssh %s %s" % (
+        shlex.quote(src.rstrip("/")),
+        " ".join("--exclude=%s" % name for name in EXCLUDES),
+        shlex.quote(host), shlex.quote("tar --no-same-owner -xf - -C " + workspace))
+    done = subprocess.run(stream, shell=True, capture_output=True, text=True)
+    if done.returncode != 0:
+        raise RuntimeError("tar sync failed: " + done.stderr[-400:])
+    return "tar stream"
+
+
+def wait_job(http, job_id, timeout, interval=0.5, sleep=time.sleep,
+             clock=time.time):
+    deadline = clock() + timeout
+    job = {}
+    while clock() < deadline:
+        _, job = http("GET", "/v1/jobs/" + job_id)
+        if job.get("state") in ("done", "failed", "cancelled", "pending_sync", "local"):
+            return job
+        sleep(interval)
+    return job
+
+
+def shell_command(cmd):
+    """Render a command array for `sh -c` without losing argument boundaries."""
+    if isinstance(cmd, str):
+        return cmd
+    parts = [str(part) for part in cmd]
+    if len(parts) == 1:
+        return parts[0]
+    return shlex.join(parts)
+
+
+def _local_shell(cmd, cwd, timeout=None):
+    return subprocess.run(["sh", "-c", shell_command(cmd)], cwd=cwd, timeout=timeout)
+
+
+_NO_LOCAL_LOCK = object()
+
+
+def _acquire_local_slot(timeout):
+    """Acquire one of DISPATCH_LOCAL_SLOTS cross-process local slots (default 1)."""
+    if fcntl is None:  # pragma: no cover - Windows
+        return _NO_LOCAL_LOCK
+    try:
+        limit = max(1, int(os.environ.get("DISPATCH_LOCAL_SLOTS", "1")))
+    except ValueError:
+        limit = 1
+    root = os.environ.get("DISPATCH_LOCAL_LOCK_DIR") or tempfile.gettempdir()
+    os.makedirs(root, exist_ok=True)
+    deadline = time.time() + max(0.0, float(timeout))
+    while True:
+        for index in range(limit):
+            handle = open(os.path.join(root, "dispatch-local-%d.lock" % index), "a+")
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return handle
+            except OSError:
+                handle.close()
+        if time.time() >= deadline:
+            return None
+        time.sleep(0.2)
+
+
+def _release_local_slot(handle):
+    if handle is None or handle is _NO_LOCAL_LOCK:
+        return
+    try:
+        fcntl.flock(handle, fcntl.LOCK_UN)
+        handle.close()
+    except OSError:  # pragma: no cover - defensive
+        pass
+
+
+def _local_artifact_log(http, job_id, repo, artifacts):
+    if not artifacts:
+        return ""
+    try:
+        bundle = collect_artifacts(repo, artifacts)
+        if bundle:
+            http("POST", "/v1/jobs/%s/local-artifact" % job_id,
+                 {"data": base64.b64encode(bundle).decode("ascii")})
+    except Exception as exc:
+        return "agent: local artifact failed: %s\n" % exc
+    return ""
+
+
+def run_job(http, repo, cmd, image, needs=(), where="auto", caches=(), timeout=600,
+            host=None, sync=None, wait=None, local_runner=None, tree=None,
+            clock=time.time, sleep=time.sleep, artifacts=(), idempotency_key=None,
+            cpus=None, memory_mb=None, blocking=True):
+    """Submit, sync if needed, wait, and return (job, http_status)."""
+    spec = {
+        "repo": os.path.basename(repo.rstrip("/")),
+        "cmd": list(cmd),
+        "image": image,
+        "needs": list(needs),
+        "where": where,
+        "tree_id": (tree or tree_id)(repo),
+        "timeout_s": timeout,
+        "caches": list(caches),
+        "artifacts": list(artifacts),
+    }
+    if host:
+        spec["host"] = host
+    if idempotency_key:
+        spec["idempotency_key"] = idempotency_key
+    if cpus is not None:
+        spec["cpus"] = cpus
+    if memory_mb is not None:
+        spec["memory_mb"] = memory_mb
+    status, job = http("POST", "/v1/jobs", spec)
+    if status != 202:
+        return job, status
+    if job.get("cache_hit") or job.get("state") in ("done", "failed", "cancelled"):
+        job["_placement"] = "cache" if job.get("cache_hit") else (
+            job.get("host") or job.get("state"))
+        return job, status
+    if not blocking and job.get("state") not in ("pending_sync", "local"):
+        job["_placement"] = job.get("host") or (
+            "local" if job.get("state") == "local" else "queue")
+        return job, status
+    deadline = clock() + timeout + 120
+    placement = job.get("host") or ("local" if job.get("state") == "local" else "queue")
+    while True:
+        state = job.get("state")
+        if state in ("done", "failed", "cancelled"):
+            job["_placement"] = job.get("host") or placement
+            return job, status
+        if state == "local":
+            placement = "local"
+            started = clock()
+            slot = None
+            try:
+                if local_runner is None:
+                    slot = _acquire_local_slot(timeout)
+                    if slot is None:
+                        result = {
+                            "exit": 124, "duration": round(clock() - started, 2),
+                            "logs": "agent: local fallback busy for %ss\n" % timeout,
+                        }
+                        http("POST", "/v1/jobs/%s/local-result" % job["id"], result)
+                        final = http("GET", "/v1/jobs/" + job["id"])[1]
+                        final["_placement"] = "local"
+                        return final, status
+                if local_runner is not None:
+                    proc = local_runner(cmd, repo)
+                else:
+                    proc = _local_shell(cmd, repo, timeout=timeout)
+                result = {"exit": proc.returncode,
+                          "duration": round(clock() - started, 2), "logs": ""}
+            except subprocess.TimeoutExpired:
+                result = {"exit": 124, "duration": round(clock() - started, 2),
+                          "logs": "agent: local job timed out after %ss\n" % timeout}
+            finally:
+                _release_local_slot(slot)
+            result["logs"] += _local_artifact_log(http, job["id"], repo, artifacts)
+            http("POST", "/v1/jobs/%s/local-result" % job["id"], result)
+            final = http("GET", "/v1/jobs/" + job["id"])[1]
+            final["_placement"] = "local"
+            return final, status
+        if state == "pending_sync":
+            placement = job.get("host") or placement
+            target = job.get("ssh_host") or job.get("host") or host
+            (sync or sync_tree)(repo, target, job["workspace"])
+            http("POST", "/v1/jobs/%s/ready" % job["id"],
+                 {"workspace": job["workspace"]})
+            if not blocking:
+                _, job = http("GET", "/v1/jobs/" + job["id"])
+                job["_placement"] = job.get("host") or placement
+                return job, status
+        remaining = deadline - clock()
+        if remaining <= 0:
+            job["_placement"] = job.get("host") or placement
+            return job, status
+        job = (wait or (lambda h, j, t: wait_job(h, j, t, sleep=sleep,
+                                                 clock=clock)))(http, job["id"],
+                                                                remaining)

@@ -1,0 +1,13 @@
+# Worker agent image for hosts without passwordless sudo (worker-c).
+# Multi-stage: the docker CLI (static, from the pinned official image) is copied in
+# because the agent shells out to `docker run` for job containers. The agent gets
+# the socket; job containers never do.
+FROM docker:29.10.1-cli AS dockercli
+
+FROM python:3.14-slim
+COPY --from=dockercli /usr/local/bin/docker /usr/local/bin/docker
+WORKDIR /app
+COPY pyproject.toml README.md ./
+COPY dispatch ./dispatch
+RUN pip install --no-cache-dir .
+ENTRYPOINT ["python", "-m", "dispatch.agent"]

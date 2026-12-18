@@ -1,0 +1,34 @@
+# Versioning and compatibility
+
+Dispatch follows [Semantic Versioning](https://semver.org/): `MAJOR.MINOR.PATCH`.
+
+## Stable in 1.x
+
+The following are public interfaces. Backward-incompatible changes require a new major version:
+
+- CLI commands and their documented flags, exit-code contract and JSON/plain output modes.
+- HTTP `/v1/*` endpoints, authentication headers and documented JSON field names/semantics.
+- MCP tool names, argument names and the documented result shape.
+- `.dispatch/build.json` schema 2 and the documented compatibility subset of `.dispatch.toml`.
+- On-disk SQLite state: upgrading must preserve existing jobs, hosts and credentials through the built-in
+  migrations. Downgrading a database after a newer release is not supported.
+- Job state names and their meaning: `queued`, `pending_sync`, `ready`, `running`, `local`, `done`, `failed`,
+  `cancelled`; host statuses `ready`, `draining` and the effective public `stale` state.
+
+## Not part of the compatibility promise
+
+- Internal Python modules/functions not exported by the CLI, HTTP API or MCP bridge.
+- Exact log wording, dashboard styling and the ordering of unordered JSON object keys.
+- Resource limits on the native backend (`image`, `cpus`, `memory_mb` are accepted but not enforced there).
+- Deployment examples, default example hostnames, and third-party services.
+
+## Deprecation
+
+A deprecated stable interface gets a `Deprecation` note in `CHANGELOG.md` and docs for at least one minor
+release before removal in a major release. Security fixes may require an immediate behavior change; such a
+change is documented in `SECURITY.md` or the release notes.
+
+## Releases
+
+Release notes live in [CHANGELOG.md](../CHANGELOG.md). Patch releases are backward-compatible bug fixes,
+minor releases add backward-compatible behavior, and major releases may change stable interfaces.

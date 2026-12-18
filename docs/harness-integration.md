@@ -1,0 +1,129 @@
+# Wiring `dispatch` into coding harnesses
+
+One MCP server, many clients. Every harness launches the same stdio bridge, which reads one env file and talks to
+the control plane over HTTP:
+
+```
+harness ──stdio──> ~/.local/bin/dispatch-mcp ──HTTP──> hub:8129
+                          │
+                          └─ ~/.config/dispatch/client.env  (DISPATCH_URL, DISPATCH_TOKEN)
+CLI: dispatch ──wrapper sources the same client.env──> hub:8129
+```
+
+`./bootstrap.sh client` installs the bridge and writes `~/.local/bin/dispatch` as a wrapper that sources
+`client.env`; plain `dispatch run …` therefore works in a new shell without exporting the token. A bare
+`uv tool install` provides the CLI but not that wrapper. Verify the bridge standalone first:
+
+```sh
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize"}' \
+              '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+  | ~/.local/bin/dispatch-mcp | tail -1
+# → {"result":{"tools":[{"name":"submit"},{"name":"status"},…]}}
+```
+
+## DSH (DeepSeek Harness)
+
+Entry in `~/.dsh/cordis.patch.yml` (applied to every profile):
+
+```yaml
+- insert:
+    - id: mcp-dispatch
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: dispatch
+        transport: stdio
+        command: /Users/you/.local/bin/dispatch-mcp
+```
+
+Tools surface as `mcp__dispatch__validate`, `…__explain`, `…__submit`, `…__status`, `…__cancel`, `…__retry`,
+`…__hosts`, `…__images`. The MCP server instructions tell agents to prefer `validate(repo_path)`
+(`.dispatch/build.json` schema 2 or `.dispatch.toml`, adapters/auto-detected defaults, remote-first,
+`wait=false`) over local builds; `explain(repo_path)` prints the resolved plan; `submit` is the custom-command
+override. CLI parity: `dispatch explain --repo <path>`, `dispatch validate --repo <path>`, `dispatch images`.
+
+Native workers advertise platform labels (`darwin,macos` on macOS; `windows` on Windows via Git Bash) and run
+`dispatch-agent --backend native` (Python 3.9+, no Docker); `needs: ["darwin"]` jobs route to a live macOS
+host and fall back locally only when `where=auto` has no eligible host. See README §Native workers.
+The
+`build-validation` skill (`bootstrap.sh client` installs it to `~/.dsh/skills/`) tells the model when to use them.
+
+Verify: `dsh web --dump-config | grep mcp-dispatch`. New sessions pick up a changed overlay; restart the app if the
+tool names do not appear.
+
+## pi
+
+```sh
+pi mcp add dispatch -- ~/.local/bin/dispatch-mcp
+pi mcp list          # dispatch: connected, 5 tools
+```
+
+Stored in `~/.pi/agent/mcp.json` (global; `-l` for a project). Tools appear as `dispatch_submit`, `dispatch_status`,
+`dispatch_cancel`, `dispatch_retry`, `dispatch_hosts`.
+
+## opencode
+
+```sh
+opencode mcp add dispatch --global -- ~/.local/bin/dispatch-mcp
+opencode mcp list    # ✓ dispatch connected
+```
+
+Stored under `mcp.servers.dispatch` in `~/.config/opencode/opencode.json` (back up before hand-editing; prefer the
+CLI, which writes the schema-correct entry).
+
+## Instructions (the "skill" part)
+
+MCP only exposes tools; the harness still has to know when to reach for them:
+
+| Harness | Instruction file | How it gets the dispatch guidance |
+|---|---|---|
+| DSH | `~/.dsh/AGENTS.md` → `~/.config/opencode/AGENTS.md` (symlink) | "Build validation — dispatch" block + the `build-validation` skill |
+| pi | `~/.pi/agent/AGENTS.md` | same block |
+| opencode | `~/.config/opencode/AGENTS.md` | same block (shared with DSH) |
+
+The canonical playbook lives in the repo at `.agents/skills/build-validation/SKILL.md`. The AGENTS blocks are
+the always-on trigger: they name the harness-specific tools (`mcp__dispatch__*` for DSH, `dispatch_*` for
+pi/opencode), require dispatch for Linux-capable builds/tests over ~5 s, call out the macOS-only exception and
+image examples, and point to the skill for the full workflow.
+
+## Removing or rotating
+
+```sh
+pi mcp remove dispatch
+opencode mcp remove dispatch            # if the version supports it; otherwise delete mcp.servers.dispatch
+# DSH: delete the mcp-dispatch entry from ~/.dsh/cordis.patch.yml
+```
+
+Rotating the **client token** (e.g. after a leak): update `~/.config/dispatch/client.env` and the hub's
+`~/.config/dispatch/dispatch.env`, restart the hub unit; all three harnesses read the client env file at launch.
+Host tokens are unrelated to harnesses and rotate with `dispatch host-rotate <name>`.
+
+## Reload semantics (important)
+
+- Editing `~/.dsh/cordis.patch.yml` is picked up **live**: the loader re-applies the overlay and remounts the MCP
+  client, so a fresh agent sees the new tool catalog without restarting the app. Verify with
+  `cordis_inspect` → `Config.listConfigs` (`include:mcp-dispatch` present) and a new session/subagent that lists
+  its tools.
+- **Tool catalogs are bound per agent/session.** A session that started before the MCP client was mounted keeps its
+  old tool list; it does not gain `mcp__dispatch__*` mid-flight. Open a new session (or restart that session) to use
+  them. Meanwhile `dispatch run …` works in any shell through the bootstrap wrapper (or after exporting the
+  client env manually).
+- The mounted client caches the server's tool list. Renaming/adding tools in `dispatch/mcp.py` is not visible to an
+  already-mounted bridge until the patch entry changes (any config edit remounts it) or the app restarts.
+
+In practice, if a harness reports **`MCP connection closed`** or still exposes an old tool schema after a
+`dispatch/mcp.py` change:
+
+- **DSH web** (launchd service `com.deepseek.dsh-web`):
+  `launchctl kickstart -k gui/$(id -u)/com.deepseek.dsh-web`. New sessions then launch a fresh bridge.
+- **DSH desktop**: quit/reopen the app, or terminate that session's `python -m dispatch.mcp` child; the app
+  respawns it on the next tool call. A crashed old bridge leaves its in-flight job `pending_sync`; cancel it
+  with `dispatch cancel <job-id>` before retrying.
+- **opencode**: restart `opencode serve --service` (or the Rune/OpenCode app). `opencode mcp list` may report
+  `No MCP servers configured` for the first seconds while the service starts; re-run it. Back up
+  `~/.config/opencode/opencode.json` before `opencode mcp add` — older versions can rewrite unrelated model
+  settings while adding an MCP entry.
+- **pi**: the bridge is launched per session; `pi mcp list` is enough to verify the fresh bridge.
+
+Verification after any bridge restart: `mcp__dispatch__hosts` (DSH) or `dispatch_hosts` (`pi mcp list` tools)
+should return the three ready hosts, and a submit with `artifacts: ["junit.xml"]` should return `artifacts` +
+`test_summary` in the job payload (and no internal `_placement` field).
