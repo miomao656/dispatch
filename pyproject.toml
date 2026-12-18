@@ -35,7 +35,7 @@ dispatch-mcp = "dispatch.mcp:main"
 packages = ["dispatch"]
 
 [tool.setuptools.package-data]
-dispatch = ["web/*.html"]
+dispatch = ["web/*.html", "web/*.svg"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

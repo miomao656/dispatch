@@ -172,6 +172,12 @@ class Manager:
         if idem and (not isinstance(idem, str) or len(idem.strip()) > 200):
             return None, 400, {"error": "idempotency_key must be at most 200 characters"}
         idem = idem.strip()
+        client_platform = spec.get("client_platform") or ""
+        if not isinstance(client_platform, str):
+            return None, 400, {"error": "client_platform must be a string"}
+        client_platform = client_platform.strip().lower()
+        if len(client_platform) > 32:
+            return None, 400, {"error": "client_platform must be at most 32 characters"}
         now = time.time()
         job_id = "bld-" + secrets.token_hex(8)
         cmd_json = json.dumps(cmd)
@@ -194,6 +200,7 @@ class Manager:
             "idempotency_key": idem,
             "cpus": cpus, "memory_mb": memory_mb,
             "timeout_s": timeout_s,
+            "client_platform": client_platform,
             "created": now, "updated": now,
         }
         if cached:
@@ -741,6 +748,7 @@ class Manager:
         now = time.time() if now is None else now
         out = {k: job[k] for k in ("id", "repo", "image", "state", "host", "workspace",
                                    "ssh_host", "exit_code", "duration", "attempts", "cache_hit",
+                                   "client_platform",
                                    "created", "updated")}
         out["cache_hit"] = bool(job["cache_hit"])
         out["cmd"] = json.loads(job["cmd"])
@@ -831,6 +839,10 @@ class Handler(BaseHTTPRequestHandler):
         mgr = self.manager
         if path == "/":
             return self._send(200, _dashboard_html(), "text/html; charset=utf-8")
+        if path == "/favicon.svg":
+            path = os.path.join(os.path.dirname(__file__), "web", "favicon.svg")
+            with open(path, "rb") as fh:
+                return self._send_raw(200, fh.read(), "image/svg+xml")
         if path == "/healthz":
             return self._send(200, {"ok": True, "version": __version__})
         if not self._client_ok():

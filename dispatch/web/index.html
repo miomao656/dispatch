@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>dispatch</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <style>
   :root { color-scheme: dark; --bg:#0e1116; --panel:#161b22; --line:#30363d; --fg:#e6edf3;
           --muted:#8b949e; --ok:#3fb950; --warn:#d29922; --err:#f85149; --accent:#58a6ff; }
@@ -130,6 +131,12 @@ function authHeaders(extra) {
   return headers;
 }
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]));
+const OS_LABELS = { macos: "macOS", linux: "Linux", windows: "Windows" };
+function localLabel(job) {
+  const raw = String(job.client_platform || "");
+  const key = raw.toLowerCase();
+  return "local (" + (OS_LABELS[key] || raw || "unknown") + ")";
+}
 
 const STAGES = {
   queued: [1, "queued"], pending_sync: [2, "syncing"], ready: [3, "ready"],
@@ -371,8 +378,11 @@ async function refresh() {
         : "<td>—</td>";
       const artifact = (j.artifacts || []).length
         ? ` <button onclick="downloadArtifact('${j.id}')">artifact</button>` : "";
+      const host = j.state === "local"
+        ? `<span class="muted" title="runs on the requester">${esc(localLabel(j))}</span>`
+        : esc(j.host || "—");
       return `<tr><td title="${esc(j.id)}">${esc(j.id)}</td><td>${esc(j.repo)}</td>
-        <td class="progress-cell">${progressHtml(j)}</td><td>${esc(j.host || "—")}</td>
+        <td class="progress-cell">${progressHtml(j)}</td><td>${host}</td>
         <td title="${esc(fullTime(j.created))}">${esc(fmtTime(j.created))}</td>
         <td title="${terminal ? "Run duration for finished jobs" : "Time since added (live)"}">${esc(fmtElapsed(j.elapsed))}</td>
         ${tests}<td>${esc(j.exit_code ?? "—")}</td><td>${j.cache_hit ? "yes" : "no"}</td>

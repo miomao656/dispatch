@@ -1,3 +1,5 @@
+import pytest
+
 from dispatch import runner
 
 
@@ -11,6 +13,14 @@ def test_blocking_false_returns_immediately_for_running_job():
     job, status = runner.run_job(http, "/tmp/r", ["x"], "img", blocking=False)
     assert status == 202 and job["_placement"] == "worker-c"
     assert calls == [("POST", "/v1/jobs", calls[0][2])]
+
+
+@pytest.mark.parametrize(("system", "expected"),
+                         [("Darwin", "macos"), ("Linux", "linux"), ("Windows", "windows"),
+                          ("FreeBSD", "freebsd"), ("", "unknown")])
+def test_client_platform_mapping(monkeypatch, system, expected):
+    monkeypatch.setattr(runner.platform, "system", lambda: system)
+    assert runner._client_platform() == expected
 
 
 def test_blocking_false_syncs_pending_job_then_returns_ready():

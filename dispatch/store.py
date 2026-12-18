@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   attempts INTEGER NOT NULL DEFAULT 0,
   cache_hit INTEGER NOT NULL DEFAULT 0,
   timeout_s INTEGER NOT NULL DEFAULT 600,
+  client_platform TEXT NOT NULL DEFAULT '',
   created REAL NOT NULL,
   updated REAL NOT NULL,
   synced_at REAL,
@@ -107,6 +108,7 @@ class Store:
                 ("synced_at", "REAL"),
                 ("started_at", "REAL"),
                 ("finished_at", "REAL"),
+                ("client_platform", "TEXT NOT NULL DEFAULT ''"),
             ):
                 if name not in job_cols:
                     self._db.execute("ALTER TABLE jobs ADD COLUMN %s %s" % (name, ddl))
@@ -190,7 +192,7 @@ class Store:
                     "artifacts": "[]", "test_summary": None, "idempotency_key": "",
                     "cpus": None, "memory_mb": None,
                     "state": "queued", "host": None, "ssh_host": "",
-                    "workspace": None, "timeout_s": 600,
+                    "workspace": None, "timeout_s": 600, "client_platform": "",
                     "created": now, "updated": now, "synced_at": None,
                     "started_at": None, "finished_at": None,
                     "lease_until": 0, "attempts": 0,
@@ -201,7 +203,7 @@ class Store:
         cols = ("id", "repo", "cmd", "image", "needs", "requested", "requested_host",
                 "tree_id", "caches", "artifact_patterns", "artifacts", "test_summary",
                 "idempotency_key", "cpus", "memory_mb",
-                "state", "host", "ssh_host", "workspace", "timeout_s", "created",
+                "state", "host", "ssh_host", "workspace", "timeout_s", "client_platform", "created",
                 "updated", "synced_at", "started_at", "finished_at", "lease_until",
                 "attempts", "cache_hit", "exit_code", "duration", "logs", "error")
         values = [job.get(c) for c in cols]

@@ -1,6 +1,6 @@
 # Harness interaction research — simpler agent and session usage
 
-This is a research note, not an API change on `main`. **P0 items 1–4 are prototyped on the separate branch
+This is a research note, not an API change on `main`. **P0 items 1–4 and the dashboard local-OS/favicon polish are prototyped on the separate branch
 `feat/harness-ux-p0` for evaluation**; they are not merged or released. The note still describes the motivation
 and the remaining P1/P2 work.
 

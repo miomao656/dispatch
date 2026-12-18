@@ -45,8 +45,29 @@ def test_dashboard_progress_elapsed_and_sort_controls(http_call):
         "downloadArtifact", "test_summary", "artifact",
         'local: [4, "local"]',
         'j.state === "local"',
+        'rel="icon"', "localLabel", "OS_LABELS", "client_platform",
     ):
         assert needle in html, needle
+
+
+def test_dashboard_favicon(http_call):
+    code, html = http_call("GET", "/")
+    assert code == 200 and 'href="/favicon.svg"' in html
+    code, svg = http_call("GET", "/favicon.svg")
+    assert code == 200 and "<svg" in svg and 'aria-label="dispatch"' in svg
+
+
+def test_client_platform_public_and_validation(http_call, manager):
+    code, job = http_call("POST", "/v1/jobs",
+                          dict(SPEC, tree_id="platform-1", client_platform="MacOS"))
+    assert code == 202 and job["state"] == "local"
+    stored = http_call("GET", "/v1/jobs/" + job["id"])[1]
+    assert stored["client_platform"] == "macos"
+    assert manager.store.get_job(job["id"])["client_platform"] == "macos"
+    assert http_call("POST", "/v1/jobs",
+                     dict(SPEC, tree_id="platform-2", client_platform=123))[0] == 400
+    assert http_call("POST", "/v1/jobs",
+                     dict(SPEC, tree_id="platform-3", client_platform="x" * 33))[0] == 400
 
 
 def test_jobs_sorting_and_elapsed(http_call, manager, monkeypatch):

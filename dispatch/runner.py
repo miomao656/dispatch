@@ -7,6 +7,7 @@ import hashlib
 import base64
 import fnmatch
 import os
+import platform
 import shlex
 import subprocess
 import tempfile
@@ -154,6 +155,12 @@ def _local_artifact_log(http, job_id, repo, artifacts):
     return ""
 
 
+def _client_platform():
+    name = platform.system()
+    return {"Darwin": "macos", "Linux": "linux", "Windows": "windows"}.get(
+        name, name.lower()[:32] or "unknown")
+
+
 def run_job(http, repo, cmd, image, needs=(), where="auto", caches=(), timeout=600,
             host=None, sync=None, wait=None, local_runner=None, tree=None,
             clock=time.time, sleep=time.sleep, artifacts=(), idempotency_key=None,
@@ -169,6 +176,7 @@ def run_job(http, repo, cmd, image, needs=(), where="auto", caches=(), timeout=6
         "timeout_s": timeout,
         "caches": list(caches),
         "artifacts": list(artifacts),
+        "client_platform": _client_platform(),
     }
     if host:
         spec["host"] = host
