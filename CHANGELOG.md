@@ -4,6 +4,16 @@ All notable user-visible changes are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and releases use
 [Semantic Versioning](https://semver.org/).
 
+## [2.1.1] — 2026-12-18
+
+### Fixed
+
+- Modern `2026-07-28` `tools/list`, `resources/list`, `resources/templates/list` and
+  `prompts/list` results include the required `ttlMs` (0 = no cache) and `cacheScope: "private"`
+  fields. DSH's MCP client rejected the previous results with `Invalid result for tools/list:
+  ttlMs ... cacheScope ...`, leaving the dispatch MCP tools unavailable over stdio.
+- Added a regression test for modern cacheable result fields; `tools/call` remains non-cacheable.
+
 ## [2.1.0] — 2026-12-18
 
 ### Added

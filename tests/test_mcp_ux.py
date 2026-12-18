@@ -50,6 +50,20 @@ def test_modern_mcp_discover_and_stateless_tools():
                        "params": {"_meta": META}}, http)["result"]["resultType"] == "complete"
 
 
+def test_modern_cacheable_results_include_ttl_and_scope():
+    http = ok_http()
+    for method, key in (("tools/list", "tools"), ("resources/list", "resources"),
+                        ("resources/templates/list", "resourceTemplates"),
+                        ("prompts/list", "prompts")):
+        result = mcp.handle({"jsonrpc": "2.0", "id": 1, "method": method,
+                             "params": {"_meta": META}}, http)["result"]
+        assert result[key] is not None
+        assert result["ttlMs"] == 0 and result["cacheScope"] == "private"
+    called = mcp.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                         "params": {"name": "hosts", "arguments": {}, "_meta": META}}, http)
+    assert "ttlMs" not in called["result"] and "cacheScope" not in called["result"]
+
+
 def test_legacy_negotiation_and_resources():
     http = ok_http()
     init = mcp.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize",

@@ -340,6 +340,13 @@ def _complete(result):
     return out
 
 
+def _cacheable(result):
+    out = dict(result)
+    out.setdefault("ttlMs", 0)
+    out.setdefault("cacheScope", "private")
+    return out
+
+
 def _discover_result():
     return _complete({"supportedVersions": list(SUPPORTED),
                       "capabilities": {"tools": {}},
@@ -388,13 +395,14 @@ def handle(request, http):
         if method in ("initialize", "ping"):
             return _rpc_error(request_id, -32601, "method not found: %s" % method)
         if method == "tools/list":
-            return {"jsonrpc": "2.0", "id": request_id, "result": _complete({"tools": TOOLS})}
+            return {"jsonrpc": "2.0", "id": request_id,
+                    "result": _complete(_cacheable({"tools": TOOLS}))}
         if method == "tools/call":
             return _tools_call_response(request_id, params, http, modern=True)
         if isinstance(method, str) and method in ("resources/list", "resources/templates/list",
                                                   "prompts/list"):
             return {"jsonrpc": "2.0", "id": request_id,
-                    "result": _complete(_empty_listing(method))}
+                    "result": _complete(_cacheable(_empty_listing(method)))}
         if request_id is None:
             return None
         return _rpc_error(request_id, -32601, "method not found: %s" % method)
