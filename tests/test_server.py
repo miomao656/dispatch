@@ -46,6 +46,7 @@ def test_dashboard_progress_elapsed_and_sort_controls(http_call):
         'local: [4, "local"]',
         'j.state === "local"',
         'rel="icon"', "localLabel", "OS_LABELS", "client_platform",
+        "hostOsLabel", "h.scope", "h.os",
     ):
         assert needle in html, needle
 
@@ -55,6 +56,24 @@ def test_dashboard_favicon(http_call):
     assert code == 200 and 'href="/favicon.svg"' in html
     code, svg = http_call("GET", "/favicon.svg")
     assert code == 200 and "<svg" in svg and 'aria-label="dispatch"' in svg
+
+
+def test_public_host_scope_and_os(http_call):
+    for name, labels, ssh_host in (
+        ("local-hub", ["linux"], "user@localhost"),
+        ("win-box", ["windows"], "user@worker.example"),
+        ("mac-box", ["darwin", "macos"], "user@127.0.0.1"),
+        ("custom-box", ["custom"], "box.example"),
+    ):
+        code, _ = http_call("POST", "/v1/hosts",
+                            {"name": name, "labels": labels, "ssh_host": ssh_host})
+        assert code == 201
+    _, body = http_call("GET", "/v1/hosts")
+    hosts = {host["name"]: host for host in body["hosts"]}
+    assert (hosts["local-hub"]["scope"], hosts["local-hub"]["os"]) == ("local", "linux")
+    assert (hosts["win-box"]["scope"], hosts["win-box"]["os"]) == ("remote", "windows")
+    assert (hosts["mac-box"]["scope"], hosts["mac-box"]["os"]) == ("local", "macos")
+    assert (hosts["custom-box"]["scope"], hosts["custom-box"]["os"]) == ("remote", "unknown")
 
 
 def test_client_platform_public_and_validation(http_call, manager):

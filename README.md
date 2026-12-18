@@ -152,7 +152,8 @@ parity: `dispatch explain --repo <path>`, `dispatch validate --repo <path>` (`--
 
 The dashboard is `http://<hub>:8129/` (paste the client token). It shows job progress (queued → syncing → ready →
 running/local → done; lifecycle, not build percentage), elapsed time, logs, cancel/retry, host drain and host
-settings. A worker that misses its heartbeat is shown as `stale` and is skipped by placement. A `local` job runs
+settings. Hosts list their **local/remote scope and OS type**; the job host column uses `remote (Linux)`-style
+labels for remote workers and `local (macOS)`-style labels for local fallback. A worker that misses its heartbeat is shown as `stale` and is skipped by placement. A `local` job runs
 on the requesting device and cannot be cancelled from the hub; stop it there, or use `--where remote` when a job
 must be cancellable.
 
@@ -229,7 +230,7 @@ The agent cleans up after every build; no cron or manual sweep is needed for nor
 | [docs/how-it-works.md](docs/how-it-works.md) | diagrams and explained states: placement, job lifecycle, heartbeats |
 | [docs/harness-integration.md](docs/harness-integration.md) | per-harness wiring, reload semantics and agent guidance |
 | [docs/harness-ux-research.md](docs/harness-ux-research.md) | research: simpler MCP and session flows for coding agents |
-| [USE-CASES.md](USE-CASES.md) | supported contract: 62 use cases → the test proving each |
+| [USE-CASES.md](USE-CASES.md) | supported contract: 63 use cases → the test proving each |
 | [docs/versioning.md](docs/versioning.md) | stable interfaces, SemVer and deprecation policy |
 | [CHANGELOG.md](CHANGELOG.md) | release history of user-visible changes |
 | [deploy/README.md](deploy/README.md) | generic hub, Docker, systemd and native worker deployment templates |

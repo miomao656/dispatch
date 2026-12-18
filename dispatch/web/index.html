@@ -100,7 +100,7 @@
   <section class="panel">
     <h2>Hosts</h2>
     <div class="scroll">
-      <table><thead><tr><th scope="col">name</th><th scope="col">connect</th><th scope="col">labels</th><th scope="col">slots</th><th scope="col">uid</th><th scope="col">status</th><th scope="col"><span class="muted">actions</span></th></tr></thead>
+      <table><thead><tr><th scope="col">name</th><th scope="col">connect</th><th scope="col" title="local = on the hub; remote = reached over SSH">type</th><th scope="col">os</th><th scope="col">labels</th><th scope="col">slots</th><th scope="col">uid</th><th scope="col">status</th><th scope="col"><span class="muted">actions</span></th></tr></thead>
         <tbody id="hosts"></tbody></table>
     </div>
     <h2 style="margin-top:14px">Host settings</h2>
@@ -136,6 +136,10 @@ function localLabel(job) {
   const raw = String(job.client_platform || "");
   const key = raw.toLowerCase();
   return "local (" + (OS_LABELS[key] || raw || "unknown") + ")";
+}
+function hostOsLabel(name) {
+  const host = hostCache.find((item) => item.name === name);
+  return host ? (OS_LABELS[host.os] || host.os || "unknown") : "unknown";
 }
 
 const STAGES = {
@@ -358,6 +362,10 @@ async function refresh() {
     el("ts").textContent = new Date().toLocaleTimeString();
     el("chips").innerHTML = Object.entries(st.by_state || {}).map(
       ([k, v]) => `<span class="chip">${esc(k)} <b>${v}</b></span>`).join("") || '<span class="muted">no jobs</span>';
+    const hostsRes = await fetch("/v1/hosts", { headers: authHeaders() });
+    if (hostsRes.status === 401) return;
+    const hosts = (await hostsRes.json()).hosts || [];
+    hostCache = hosts;
     const jobsRes = await fetch(`/v1/jobs?sort=${sortKey}&order=${sortDir}`, { headers: authHeaders() });
     if (jobsRes.status === 401) {
       el("log").textContent = "unauthorized — paste the client token in the header field";
@@ -380,7 +388,11 @@ async function refresh() {
         ? ` <button onclick="downloadArtifact('${j.id}')">artifact</button>` : "";
       const host = j.state === "local"
         ? `<span class="muted" title="runs on the requester">${esc(localLabel(j))}</span>`
-        : esc(j.host || "—");
+        : j.host
+          ? `<span title="remote worker">remote (${esc(hostOsLabel(j.host))}) · ${esc(j.host)}</span>`
+          : j.cache_hit
+            ? '<span class="muted">cache</span>'
+            : "—";
       return `<tr><td title="${esc(j.id)}">${esc(j.id)}</td><td>${esc(j.repo)}</td>
         <td class="progress-cell">${progressHtml(j)}</td><td>${host}</td>
         <td title="${esc(fullTime(j.created))}">${esc(fmtTime(j.created))}</td>
@@ -388,13 +400,10 @@ async function refresh() {
         ${tests}<td>${esc(j.exit_code ?? "—")}</td><td>${j.cache_hit ? "yes" : "no"}</td>
         <td><button onclick="showLogs('${j.id}')">logs</button> ${button}${artifact}</td></tr>`;
     }).join("");
-    const hostsRes = await fetch("/v1/hosts", { headers: authHeaders() });
-    if (hostsRes.status === 401) return;
-    const hosts = (await hostsRes.json()).hosts || [];
-    hostCache = hosts;
     el("hosts").innerHTML = hosts.map((h) => {
       const action = h.status === "draining" ? "undrain" : "drain";
       return `<tr><td>${esc(h.name)}</td><td title="${esc(h.ssh_host || "")}">${esc(h.ssh_host || "—")}</td>
+        <td>${esc(h.scope || "remote")}</td><td>${esc(OS_LABELS[h.os] || h.os || "unknown")}</td>
         <td>${esc((h.labels || []).join(","))}</td><td>${h.slots}</td><td>${h.uid}</td>
         <td>${esc(h.status)}</td>
         <td><button data-host-action="edit" data-host="${esc(h.name)}">edit</button>

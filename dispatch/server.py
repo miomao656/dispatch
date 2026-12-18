@@ -7,6 +7,7 @@ import math
 import os
 import re
 import secrets
+import socket
 import sqlite3
 import threading
 import time
@@ -46,6 +47,28 @@ def _clean_ssh_host(value):
     if not value or value.startswith("-") or not SSH_HOST_RE.fullmatch(value):
         return None
     return value
+
+
+def _host_scope(ssh_host):
+    """Return local when the worker's SSH target is the hub itself, else remote."""
+    target = (ssh_host or "").rsplit("@", 1)[-1].strip().lower().strip("[]")
+    local_names = {"localhost", "127.0.0.1", "::1"}
+    try:
+        local_names.add(socket.gethostname().lower())
+    except OSError:  # pragma: no cover - hostname lookup fails on exotic hosts
+        pass
+    return "local" if target in local_names else "remote"
+
+
+def _host_os(labels):
+    labels = {str(label).lower() for label in labels}
+    if "windows" in labels:
+        return "windows"
+    if labels & {"darwin", "macos"}:
+        return "macos"
+    if "linux" in labels:
+        return "linux"
+    return "unknown"
 
 
 def _clean_host_name(value):
@@ -442,6 +465,8 @@ class Manager:
                 host, time.time(), self.cfg["staleness"]):
             out["status"] = "stale"
         out["labels"] = json.loads(host["labels"])
+        out["scope"] = _host_scope(host.get("ssh_host") or host.get("name") or "")
+        out["os"] = _host_os(out["labels"])
         return out
 
     def host_name_for_token(self, token):
