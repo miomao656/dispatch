@@ -38,8 +38,8 @@ Entry in `~/.dsh/cordis.patch.yml` (applied to every profile):
         command: /Users/you/.local/bin/dispatch-mcp
 ```
 
-Tools surface as `mcp__dispatch__validate`, `…__explain`, `…__submit`, `…__status`, `…__cancel`, `…__retry`,
-`…__hosts`, `…__images`. The MCP server instructions tell agents to prefer `validate(repo_path)`
+Tools surface as `mcp__dispatch__validate`, `…__explain`, `…__submit`, `…__status`, `…__jobs`, `…__logs`,
+`…__cancel`, `…__retry`, `…__hosts`, `…__images`. The MCP server instructions tell agents to prefer `validate(repo_path)`
 (`.dispatch/build.json` schema 2 or `.dispatch.toml`, adapters/auto-detected defaults, remote-first,
 `wait=false`) over local builds; `explain(repo_path)` prints the resolved plan; `submit` is the custom-command
 override. CLI parity: `dispatch explain --repo <path>`, `dispatch validate --repo <path>`, `dispatch images`.
@@ -57,7 +57,7 @@ tool names do not appear.
 
 ```sh
 pi mcp add dispatch -- ~/.local/bin/dispatch-mcp
-pi mcp list          # dispatch: connected, 8 tools
+pi mcp list          # dispatch: connected, 10 tools
 ```
 
 Stored in `~/.pi/agent/mcp.json` (global; `-l` for a project). Tools appear as `dispatch_submit`, `dispatch_status`,

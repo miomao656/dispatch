@@ -14,7 +14,9 @@ INSTRUCTIONS = (
     "Start with validate(repo_path): it reads .dispatch/build.json (schema 2) or .dispatch.toml "
     "(image, cmd, setup, workdir, cache, where, timeout_s) or auto-detects Cargo/Python/Node/Gradle "
     "adapters. validate defaults to where=remote and wait=false; "
-    "long jobs should use wait=false and status(job_id), while wait=true returns the final job/log. "
+    "validate and submit return after submit/sync by default (wait=false). Poll status(job_id) or "
+    "jobs(limit=..., repo=..., state=..., host=...) for compact summaries, and read logs(job_id, tail=...) "
+    "only when needed. Pass wait=true for a blocking final job/log on short jobs. "
     "submit accepts custom cmd/image; image defaults to auto-detection. macOS-only work (xcodebuild, "
     "iOS, CoreAudio/VST3/AU) can use a registered native macOS worker with needs=['darwin'] "
     "(image ignored); with no eligible host, where=auto falls back to local execution, while "
@@ -33,8 +35,8 @@ def _tool(name, description, properties, required):
 TOOLS = [
     _tool("submit",
           "Submit a build/test job, sync the working tree to the assigned host. `cmd` and `image` "
-          "default from .dispatch.toml or auto-detection. By default waits for the final job/log; "
-          "set wait=false to return after queue/sync. `host` "
+          "default from .dispatch.toml or auto-detection. Returns after submit/sync by default "
+          "(wait=false); set wait=true to wait for the final job/log. `host` "
           "prefers that worker while healthy; a stale/offline pin falls back to a live "
           "worker or local execution. Auto falls back to local when no worker can take "
           "the job; `where=remote` queues instead. Supports `artifacts` globs (JUnit "
@@ -42,7 +44,6 @@ TOOLS = [
           {"repo_path": {"type": "string"},
            "cmd": {"type": "array", "items": {"type": "string"}},
            "image": {"type": "string", "description": "Worker image; omit or 'auto' to detect."},
-           "repo": {"type": "string"},
            "needs": {"type": "array", "items": {"type": "string"}},
            "where": {"type": "string", "enum": ["auto", "local", "remote"]},
            "caches": {"type": "array", "items": {"type": "object"}},
@@ -52,12 +53,13 @@ TOOLS = [
            "memory_mb": {"type": "integer"},
            "timeout_s": {"type": "integer"},
            "host": {"type": "string"},
-           "wait": {"type": "boolean", "description": "Wait for completion; default true for submit."}},
+           "wait": {"type": "boolean", "description": "Wait for completion; default false."}},
           ["repo_path"]),
     _tool("validate",
           "Validate a repository using .dispatch.toml or auto-detected defaults. Defaults: "
           "where=remote, wait=false (returns the queued job for status polling), needs=[linux], "
-          "timeout=1800s. Use wait=true for the final job/log. Overrides cmd/image/where/host/"
+          "timeout=1800s. Use wait=true for the final job/log. Supports idempotency_key. "
+          "Overrides cmd/image/where/host/"
           "timeout_s/caches/cpus/memory_mb/artifacts.",
           {"repo_path": {"type": "string"},
            "cmd": {"type": "array", "items": {"type": "string"}},
@@ -70,6 +72,7 @@ TOOLS = [
            "memory_mb": {"type": "integer"},
            "timeout_s": {"type": "integer"},
            "host": {"type": "string"},
+           "idempotency_key": {"type": "string"},
            "wait": {"type": "boolean", "description": "Wait for completion; default false for validate."}},
           ["repo_path"]),
     _tool("explain",
@@ -88,8 +91,20 @@ TOOLS = [
            "cpus": {"type": "number"},
            "memory_mb": {"type": "integer"}},
           ["repo_path"]),
-    _tool("status", "Job state, exit code, duration and logs.",
+    _tool("status", "Job state, exit code, duration and a compact summary; use logs for output.",
           {"job_id": {"type": "string"}}, ["job_id"]),
+    _tool("jobs",
+          "List recent jobs newest-first as compact summaries, optionally filtered by repo, state or "
+          "host. Use this to recover a job id after context loss; call logs(job_id) for output.",
+          {"limit": {"type": "integer", "description": "Maximum jobs to return (1-100, default 10)."},
+           "repo": {"type": "string"},
+           "state": {"type": "string", "description": "For example queued, running, local, done, failed."},
+           "host": {"type": "string"}},
+          []),
+    _tool("logs", "Read the log for a job; use optional tail to return only the last N lines.",
+          {"job_id": {"type": "string"},
+           "tail": {"type": "integer", "description": "Return only the last N lines (positive)."}},
+          ["job_id"]),
     _tool("cancel", "Cancel a queued or running job.",
           {"job_id": {"type": "string"}}, ["job_id"]),
     _tool("retry", "Re-queue a finished (done/failed/cancelled) job.",
@@ -110,6 +125,17 @@ def _job_payload(job):
     return job
 
 
+def _job_summary(job):
+    if not isinstance(job, dict):
+        return job
+    keys = ("id", "repo", "state", "host", "exit_code", "duration", "error", "cache_hit",
+            "elapsed", "created", "updated", "timings", "test_summary", "artifacts")
+    out = {key: job[key] for key in keys if key in job}
+    if "state" in job:
+        out["next"] = "logs" if job["state"] in ("done", "failed", "cancelled") else "poll"
+    return out
+
+
 def call_tool(name, arguments, http):
     if not isinstance(arguments, dict):
         raise ValueError("arguments must be an object")
@@ -119,7 +145,7 @@ def call_tool(name, arguments, http):
             raise ValueError("repo_path is required")
         args = dict(arguments)
         repo_path = args.pop("repo_path")
-        wait = args.get("wait", name == "submit") if name != "explain" else False
+        wait = args.get("wait", False) if name != "explain" else False
         if not isinstance(wait, bool):
             raise ValueError("wait must be a boolean")
         resolved = profiles.resolve(
@@ -159,7 +185,53 @@ def call_tool(name, arguments, http):
         if not isinstance(arguments.get("job_id"), str) or not arguments["job_id"]:
             raise ValueError("job_id is required")
         code, data = http("GET", "/v1/jobs/" + arguments["job_id"])
+        if code == 200 and isinstance(data, dict):
+            data = _job_summary(data)
         return _text({"status": code, "job": data})
+    if name == "jobs":
+        limit = arguments.get("limit", 10)
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 100:
+            raise ValueError("limit must be an integer between 1 and 100")
+        filters = {}
+        for field in ("repo", "state", "host"):
+            value = arguments.get(field)
+            if value is None:
+                continue
+            if not isinstance(value, str):
+                raise ValueError("%s must be a string" % field)
+            if value:
+                filters[field] = value
+        code, data = http("GET", "/v1/jobs?sort=created&order=desc")
+        if code != 200 or not isinstance(data, dict):
+            return _text({"status": code, "jobs": [],
+                          "error": data.get("error") if isinstance(data, dict) else str(data)})
+        jobs = [job for job in data.get("jobs", [])
+                if isinstance(job, dict) and all(job.get(field) == value
+                                                  for field, value in filters.items())]
+        jobs.sort(key=lambda job: (float(job.get("created") or 0), str(job.get("id") or "")),
+                  reverse=True)
+        listed = [_job_summary(job) for job in jobs[:limit]]
+        return _text({"status": code, "jobs": listed, "count": len(listed),
+                      "total_matching": len(jobs)})
+    if name == "logs":
+        if not isinstance(arguments.get("job_id"), str) or not arguments["job_id"]:
+            raise ValueError("job_id is required")
+        tail = arguments.get("tail")
+        if tail is not None and (isinstance(tail, bool) or not isinstance(tail, int) or tail < 1):
+            raise ValueError("tail must be a positive integer")
+        code, data = http("GET", "/v1/jobs/" + arguments["job_id"])
+        if code != 200 or not isinstance(data, dict):
+            return _text({"status": code, "job_id": arguments["job_id"],
+                          "error": data.get("error") if isinstance(data, dict) else str(data)})
+        logs = data.get("logs") or ""
+        truncated = False
+        if tail is not None:
+            lines = logs.splitlines(keepends=True)
+            if len(lines) > tail:
+                logs = "".join(lines[-tail:])
+                truncated = True
+        return _text({"status": code, "job_id": arguments["job_id"], "state": data.get("state"),
+                      "logs": logs, "truncated": truncated})
     if name == "cancel":
         if not isinstance(arguments.get("job_id"), str) or not arguments["job_id"]:
             raise ValueError("job_id is required")

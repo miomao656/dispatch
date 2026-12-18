@@ -92,13 +92,15 @@ worker at a time. See [How dispatch works](docs/how-it-works.md) for placement, 
 | opencode | `opencode mcp add dispatch --global -- ~/.local/bin/dispatch-mcp` |
 | generic | `{"mcpServers": {"dispatch": {"command": "/path/to/dispatch-mcp"}}}` |
 
-MCP tools are `validate`, `explain`, `submit`, `status`, `cancel`, `retry`, `hosts`, `images` (DSH exposes
-`mcp__dispatch__*`; pi/opencode use `dispatch_*`). The shortest agent workflow is:
+MCP tools are `validate`, `explain`, `submit`, `status`, `jobs`, `logs`, `cancel`, `retry`, `hosts`, `images`
+(DSH exposes `mcp__dispatch__*`; pi/opencode use `dispatch_*`). The shortest agent workflow is:
 
 1. `validate(repo_path)` — uses `.dispatch/build.json` schema 2, legacy `.dispatch.toml`, built-in adapters, or
    auto-detection; defaults to `where=remote`, `wait=false`, `timeout=1800`, `needs=["linux"]`.
-2. `status(job_id)` until `done`, `failed` or `cancelled`, then read the log; pass `wait=true` for short jobs.
+2. `status(job_id)` returns a compact summary until `done`, `failed` or `cancelled`; use `jobs(limit=..., repo=...,
+   state=..., host=...)` to recover a job id after context loss, and `logs(job_id, tail=...)` to read output.
 3. For a custom command or image, use `submit(repo_path, cmd, image, ...)`; `image` may be omitted/`auto`.
+   Both `validate` and `submit` default to `wait=false`; pass `wait=true` for a blocking final result on short jobs.
 
 `explain(repo_path)` shows the resolved plan without submitting. `hosts` shows ready, draining and stale workers;
 `images` lists built-in image defaults. The MCP server instructions and `build-validation` skill tell agents to
@@ -227,7 +229,7 @@ The agent cleans up after every build; no cron or manual sweep is needed for nor
 | [docs/how-it-works.md](docs/how-it-works.md) | diagrams and explained states: placement, job lifecycle, heartbeats |
 | [docs/harness-integration.md](docs/harness-integration.md) | per-harness wiring, reload semantics and agent guidance |
 | [docs/harness-ux-research.md](docs/harness-ux-research.md) | research: simpler MCP and session flows for coding agents |
-| [USE-CASES.md](USE-CASES.md) | supported contract: 59 use cases → the test proving each |
+| [USE-CASES.md](USE-CASES.md) | supported contract: 61 use cases → the test proving each |
 | [docs/versioning.md](docs/versioning.md) | stable interfaces, SemVer and deprecation policy |
 | [CHANGELOG.md](CHANGELOG.md) | release history of user-visible changes |
 | [deploy/README.md](deploy/README.md) | generic hub, Docker, systemd and native worker deployment templates |

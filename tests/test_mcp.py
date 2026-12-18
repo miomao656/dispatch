@@ -32,10 +32,14 @@ def test_initialize_notification_ping_and_unknown():
 def test_tools_list_exposes_the_tools():
     listed = mcp.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, ok_http())
     names = [tool["name"] for tool in listed["result"]["tools"]]
-    assert names == ["submit", "validate", "explain", "status", "cancel", "retry", "hosts", "images"]
+    assert names == ["submit", "validate", "explain", "status", "jobs", "logs", "cancel",
+                     "retry", "hosts", "images"]
     submit = next(t for t in listed["result"]["tools"] if t["name"] == "submit")
     assert submit["inputSchema"]["required"] == ["repo_path"]
     assert "wait" in submit["inputSchema"]["properties"]
+    assert "repo" not in submit["inputSchema"]["properties"]
+    validate = next(t for t in listed["result"]["tools"] if t["name"] == "validate")
+    assert "idempotency_key" in validate["inputSchema"]["properties"]
 
 
 def test_tools_call_routes_to_api():
@@ -85,12 +89,19 @@ def test_validate_defaults_async_and_submit_wait_false(monkeypatch):
     assert seen["resolve"][1]["default_timeout"] == 1800
     assert seen["resolve"][1]["default_needs"] == ["linux"]
     assert seen["run"][1]["blocking"] is False
+    mcp.call_tool("submit", {"repo_path": "/tmp/r", "cmd": ["x"], "image": "i"},
+                  ok_http())
+    assert seen["run"][1]["blocking"] is False
     mcp.call_tool("submit", {"repo_path": "/tmp/r", "cmd": ["x"], "image": "i",
                              "wait": False}, ok_http())
     assert seen["run"][1]["blocking"] is False
     mcp.call_tool("submit", {"repo_path": "/tmp/r", "cmd": ["x"], "image": "i",
                              "wait": True}, ok_http())
     assert seen["run"][1]["blocking"] is True
+    mcp.call_tool("validate", {"repo_path": "/tmp/r", "wait": True,
+                               "idempotency_key": "dedupe-me"}, ok_http())
+    assert seen["run"][1]["blocking"] is True
+    assert seen["run"][1]["idempotency_key"] == "dedupe-me"
     with pytest.raises(ValueError, match="wait must be a boolean"):
         mcp.call_tool("submit", {"repo_path": "/tmp/r", "cmd": ["x"], "image": "i",
                                  "wait": "yes"}, ok_http())
@@ -104,6 +115,7 @@ def test_tool_output_hides_internal_fields(monkeypatch):
     payload = json.loads(out["content"][0]["text"])
     assert payload["job"] == {"id": "bld-1"}
     assert mcp._job_payload("raw") == "raw"
+    assert mcp._job_summary("raw") == "raw"
 
 
 def test_unknown_tool_is_an_invalid_params_error():
@@ -139,6 +151,7 @@ def test_resource_and_prompt_listing_is_empty_but_valid():
 
 def test_malformed_tool_arguments_are_invalid_params():
     for name, arguments in (("submit", {}), ("validate", {}), ("explain", {}), ("status", {}),
+                            ("jobs", {"limit": 0}), ("logs", {}),
                             ("cancel", {}), ("retry", {}), ("hosts", []),
                             ("images", [])):
         response = mcp.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -147,6 +160,113 @@ def test_malformed_tool_arguments_are_invalid_params():
         assert response["error"]["code"] == -32602, (name, arguments)
     with pytest.raises(ValueError):
         mcp.call_tool("status", {}, ok_http())
+
+
+def test_jobs_lists_compact_summaries_with_filters():
+    jobs = [
+        {"id": "old", "repo": "my-app", "state": "done", "host": "worker-c", "created": 1,
+         "logs": "old logs", "test_summary": {"passed": 1, "tests": 1},
+         "artifacts": [], "timings": {"wait_seconds": 1, "run_seconds": 2}},
+        {"id": "new", "repo": "my-app", "state": "running", "host": "worker-c", "created": 3,
+         "logs": "new logs"},
+        {"id": "other", "repo": "other", "state": "failed", "host": "worker-a", "created": 2,
+         "logs": "other logs"},
+        "ignore-me",
+    ]
+    requests = []
+
+    def fake_http(method, path, body=None):
+        requests.append((method, path))
+        return 200, {"jobs": jobs}
+
+    out = mcp.call_tool("jobs", {"limit": 2, "repo": "my-app", "state": "running",
+                                 "host": "worker-c"}, fake_http)
+    payload = json.loads(out["content"][0]["text"])
+    assert requests == [("GET", "/v1/jobs?sort=created&order=desc")]
+    assert payload["count"] == 1 and payload["total_matching"] == 1
+    assert payload["jobs"] == [{"id": "new", "repo": "my-app", "state": "running",
+                                "host": "worker-c", "created": 3, "next": "poll"}]
+    assert "logs" not in payload["jobs"][0]
+
+    out = mcp.call_tool("jobs", {"limit": 2}, fake_http)
+    payload = json.loads(out["content"][0]["text"])
+    assert [job["id"] for job in payload["jobs"]] == ["new", "other"]
+    assert payload["count"] == 2 and payload["total_matching"] == 3
+    assert payload["jobs"][0]["next"] == "poll"
+    assert payload["jobs"][1]["next"] == "logs"
+
+    out = mcp.call_tool("jobs", {"repo": "", "state": "", "host": "", "limit": 100},
+                        fake_http)
+    assert json.loads(out["content"][0]["text"])["count"] == 3
+
+
+@pytest.mark.parametrize("limit", [0, 101, -1, True, "10"])
+def test_jobs_rejects_bad_limit(limit):
+    with pytest.raises(ValueError, match="limit must be an integer between 1 and 100"):
+        mcp.call_tool("jobs", {"limit": limit}, ok_http())
+
+
+@pytest.mark.parametrize("field", ["repo", "state", "host"])
+def test_jobs_rejects_non_string_filters(field):
+    with pytest.raises(ValueError, match=field + " must be a string"):
+        mcp.call_tool("jobs", {field: 7}, ok_http())
+
+
+def test_jobs_reports_api_errors():
+    out = mcp.call_tool("jobs", {}, lambda *a: (503, {"error": "down"}))
+    payload = json.loads(out["content"][0]["text"])
+    assert payload == {"status": 503, "jobs": [], "error": "down"}
+    out = mcp.call_tool("jobs", {}, lambda *a: (200, "not-a-dict"))
+    payload = json.loads(out["content"][0]["text"])
+    assert payload == {"status": 200, "jobs": [], "error": "not-a-dict"}
+
+
+def test_logs_full_tail_and_errors():
+    job = {"id": "bld-1", "state": "done", "logs": "one\ntwo\nthree\n"}
+
+    def fake_http(method, path, body=None):
+        assert method == "GET" and path == "/v1/jobs/bld-1"
+        return 200, job
+
+    out = mcp.call_tool("logs", {"job_id": "bld-1"}, fake_http)
+    payload = json.loads(out["content"][0]["text"])
+    assert payload == {"status": 200, "job_id": "bld-1", "state": "done",
+                       "logs": "one\ntwo\nthree\n", "truncated": False}
+    out = mcp.call_tool("logs", {"job_id": "bld-1", "tail": 2}, fake_http)
+    payload = json.loads(out["content"][0]["text"])
+    assert payload["logs"] == "two\nthree\n" and payload["truncated"] is True
+    out = mcp.call_tool("logs", {"job_id": "bld-1", "tail": 3}, fake_http)
+    payload = json.loads(out["content"][0]["text"])
+    assert payload["logs"] == "one\ntwo\nthree\n" and payload["truncated"] is False
+
+    out = mcp.call_tool("logs", {"job_id": "bld-1"},
+                        lambda *a: (404, {"error": "unknown job"}))
+    payload = json.loads(out["content"][0]["text"])
+    assert payload == {"status": 404, "job_id": "bld-1", "error": "unknown job"}
+    out = mcp.call_tool("logs", {"job_id": "bld-1"}, lambda *a: (200, "not-a-dict"))
+    payload = json.loads(out["content"][0]["text"])
+    assert payload == {"status": 200, "job_id": "bld-1", "error": "not-a-dict"}
+
+
+@pytest.mark.parametrize("tail", [0, -1, True, "2"])
+def test_logs_rejects_bad_tail(tail):
+    with pytest.raises(ValueError, match="tail must be a positive integer"):
+        mcp.call_tool("logs", {"job_id": "bld-1", "tail": tail}, ok_http())
+
+
+def test_status_returns_compact_summary_and_error_passthrough():
+    job = {"id": "bld-1", "repo": "my-app", "state": "running", "host": "worker-c",
+           "logs": "big log", "created": 1, "updated": 2, "timings": {}}
+    out = mcp.call_tool("status", {"job_id": "bld-1"}, lambda *a: (200, job))
+    payload = json.loads(out["content"][0]["text"])
+    assert payload["job"]["state"] == "running" and payload["job"]["next"] == "poll"
+    assert "logs" not in payload["job"]
+    done = dict(job, state="done")
+    out = mcp.call_tool("status", {"job_id": "bld-1"}, lambda *a: (200, done))
+    assert json.loads(out["content"][0]["text"])["job"]["next"] == "logs"
+    out = mcp.call_tool("status", {"job_id": "bld-1"}, lambda *a: (404, {"error": "unknown job"}))
+    assert json.loads(out["content"][0]["text"]) == {
+        "status": 404, "job": {"error": "unknown job"}}
 
 
 def test_invalid_request_and_internal_errors_keep_bridge_alive():

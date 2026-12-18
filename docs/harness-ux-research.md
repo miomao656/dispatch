@@ -1,13 +1,15 @@
 # Harness interaction research — simpler agent and session usage
 
-This is a research note, not yet an API change. It looks at how coding-agent harnesses (DSH, pi, opencode)
-currently reach dispatch and proposes improvements that reduce the number of decisions an agent must make.
+This is a research note, not an API change on `main`. **P0 items 1–4 are prototyped on the separate branch
+`feat/harness-ux-p0` for evaluation**; they are not merged or released. The note still describes the motivation
+and the remaining P1/P2 work.
 
 ## What exists today
 
 - A stdio MCP bridge (`dispatch-mcp`) talks to the hub and is configured per harness.
-- The bridge advertises eight tools: `validate`, `explain`, `submit`, `status`, `cancel`, `retry`, `hosts`,
-  `images`. `initialize` also sends a short server-instructions string.
+- The bridge on `main` advertises eight tools: `validate`, `explain`, `submit`, `status`, `cancel`, `retry`,
+  `hosts`, `images`. The P0 branch adds `jobs` and `logs` and makes `status` compact.
+- `initialize` also sends a short server-instructions string.
 - `bootstrap.sh client` installs the CLI/MCP wrappers and copies the `build-validation` skill when a DSH skills
   directory exists. Harness configuration (for example `mcp-dispatch` in the DSH overlay) is manual.
 - DSH binds a tool catalog per session and caches the mounted MCP client's list. A new session or an overlay
