@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dispatch"
-version = "1.0.0"
+version = "2.0.0"
 description = "Dispatch build/test jobs to worker hosts: queue, placement, leases, dashboard, MCP."
 readme = "README.md"
 requires-python = ">=3.9"

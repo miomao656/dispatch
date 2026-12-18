@@ -34,7 +34,7 @@ Install one role from a checkout (idempotent and env-driven):
 Or install the client package:
 
 ```bash
-uv tool install "git+https://github.com/miomao656/dispatch@v1.0.0"
+uv tool install "git+https://github.com/miomao656/dispatch@v2.0.0"
 ```
 
 `bootstrap.sh client` writes `~/.local/bin/dispatch` and `dispatch-mcp` wrappers that source

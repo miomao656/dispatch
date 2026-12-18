@@ -2,7 +2,7 @@
 
 Dispatch follows [Semantic Versioning](https://semver.org/): `MAJOR.MINOR.PATCH`.
 
-## Stable in 1.x
+## Stable in 2.x
 
 The following are public interfaces. Backward-incompatible changes require a new major version:
 
@@ -14,6 +14,10 @@ The following are public interfaces. Backward-incompatible changes require a new
   migrations. Downgrading a database after a newer release is not supported.
 - Job state names and their meaning: `queued`, `pending_sync`, `ready`, `running`, `local`, `done`, `failed`,
   `cancelled`; host statuses `ready`, `draining` and the effective public `stale` state.
+
+2.0.0 intentionally changed three MCP behaviors from 1.x: `validate` and `submit` default to `wait=false`,
+`status` returns a compact summary without logs (use `logs`), and the unused `submit.repo` argument was removed.
+The HTTP `/v1/*` and CLI contracts are unchanged; see [CHANGELOG.md](../CHANGELOG.md).
 
 ## Not part of the compatibility promise
 

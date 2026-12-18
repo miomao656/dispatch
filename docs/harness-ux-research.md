@@ -1,14 +1,14 @@
 # Harness interaction research — simpler agent and session usage
 
-This is a research note, not an API change on `main`. **P0 items 1–4 and the dashboard local-OS/favicon polish are prototyped on the separate branch
-`feat/harness-ux-p0` for evaluation**; they are not merged or released. The note still describes the motivation
-and the remaining P1/P2 work.
+This research note originally described the pre-2.0 MCP surface. **P0 items 1–4 and the dashboard
+local-OS/favicon polish were implemented and released in 2.0.0**; the remaining P1/P2 items are future work.
 
 ## What exists today
 
 - A stdio MCP bridge (`dispatch-mcp`) talks to the hub and is configured per harness.
-- The bridge on `main` advertises eight tools: `validate`, `explain`, `submit`, `status`, `cancel`, `retry`,
-  `hosts`, `images`. The P0 branch adds `jobs` and `logs` and makes `status` compact.
+- Before 2.0.0 the bridge advertised eight tools and `status` embedded logs. It now advertises ten tools
+  (adding `jobs` and `logs`), `status` is compact, and `validate`/`submit` both default to asynchronous
+  submission.
 - `initialize` also sends a short server-instructions string.
 - `bootstrap.sh client` installs the CLI/MCP wrappers and copies the `build-validation` skill when a DSH skills
   directory exists. Harness configuration (for example `mcp-dispatch` in the DSH overlay) is manual.

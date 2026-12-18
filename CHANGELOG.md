@@ -4,6 +4,30 @@ All notable user-visible changes are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and releases use
 [Semantic Versioning](https://semver.org/).
 
+## [2.0.0] — 2026-12-18
+
+### Added
+
+- MCP `jobs(limit, repo, state, host)` for newest-first compact job discovery, and `logs(job_id, tail)` for
+  on-demand output with truncation reporting. Both have CLI/API parity and make sessions recoverable after
+  context loss or a harness restart.
+- Dashboard local jobs show the requesting platform as `local (macOS)`, `local (Linux)` or `local (Windows)`;
+  `client_platform` is runner-supplied, normalized by the server, stored with the job and exposed publicly.
+  Older jobs without metadata show `local (unknown)`.
+- Project logo served at `/favicon.svg` and linked from the dashboard (`dispatch/web/favicon.svg` is packaged
+  with `web/*.svg`).
+- `validate` MCP schema now exposes and forwards `idempotency_key`.
+
+### Changed (breaking MCP behavior)
+
+- MCP `validate` **and** `submit` now default to `wait=false`, returning after submit/sync; pass `wait=true`
+  for the previous blocking final-result behavior. Update prompts/skills that assumed `submit` waited.
+- MCP `status` now returns a compact summary without logs and includes a `next` hint (`poll` or `logs`);
+  call `logs(job_id)` to fetch log text. The HTTP `/v1/*` and CLI interfaces are unchanged.
+- Removed the non-functional `repo` field from the MCP `submit` schema (use `repo_path`).
+
+See [docs/harness-ux-research.md](docs/harness-ux-research.md) for the research and remaining P1/P2 work.
+
 ## [1.0.0] — 2026-12-18
 
 The first production release. The CLI, `/v1/*` HTTP API, MCP tools, and
