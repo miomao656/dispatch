@@ -4,6 +4,16 @@ All notable user-visible changes are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and releases use
 [Semantic Versioning](https://semver.org/).
 
+## [2.0.1] — 2026-12-18
+
+### Fixed
+
+- **Dashboard Hosts table shows local/remote scope and OS type** (derived from the SSH target and worker
+  labels); the job host column now labels remote workers as `remote (Linux)`-style and local fallback as
+  `local (macOS)`-style; cache hits show `cache`.
+- The scope/OS fields are additive public host fields (`scope`, `os`) and do not change the HTTP API
+  contracts. `local` scope means the worker's SSH target is loopback or the hub's own hostname.
+
 ## [2.0.0] — 2026-12-18
 
 ### Added
