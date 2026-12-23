@@ -258,6 +258,20 @@ def test_run_cli_env_flag_and_validation():
         cli.cmd_run(run_args(env=["BAD-NAME=value"]), client)
 
 
+def test_run_cli_service_flag_forwarding_and_validation():
+    client = FakeClient([(202, {"id": "bld-1", "state": "done", "cache_hit": False,
+                                "exit_code": 0})])
+    first = {"name": "db", "image": "postgres:18", "ready": "pg_isready"}
+    second = {"name": "cache", "image": "redis:7", "ready": ["redis-cli", "ping"]}
+    assert cli.cmd_run(run_args(service=[json.dumps(first), json.dumps(second)]), client) == 0
+    services = client.calls[0][2]["services"]
+    assert [service["name"] for service in services] == ["db", "cache"]
+    assert services[0]["env"] == {} and services[1]["ready"] == ["redis-cli", "ping"]
+    for entry in ("not-json", "[]", json.dumps({"name": "Bad", "image": "i", "ready": "x"})):
+        with pytest.raises(ValueError, match="--service|invalid --service"):
+            cli.cmd_run(run_args(service=[entry]), client)
+
+
 def test_run_local_job_timeout_reports_124(monkeypatch):
     client = FakeClient([(202, {"id": "bld-1", "state": "local", "cache_hit": False}),
                          (200, {}),
@@ -320,6 +334,26 @@ def test_run_local_job_uploads_artifacts(tmp_path):
     raw = base64.b64decode(artifact_call[0][2]["data"])
     with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as archive:
         assert archive.getnames() == ["junit.xml"]
+    assert artifact_call[0][2]["generation"] == 1
+    result_call = [call for call in client.calls if call[1].endswith("/local-result")]
+    assert result_call[0][2]["generation"] == 1
+
+
+def test_run_local_job_forwards_attempt_generation(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    client = FakeClient([
+        (202, {"id": "bld-gen", "state": "local", "generation": 3,
+               "cache_hit": False}),
+        (200, {}),
+        (200, {"id": "bld-gen", "state": "done", "generation": 3,
+               "cache_hit": False, "attempts": 0, "logs": ""}),
+    ])
+    local = lambda cmd, cwd=None: SimpleNamespace(returncode=0)
+    job, status = runner_mod.run_job(client, str(repo), ["x"], "img", local_runner=local)
+    assert status == 202 and job["state"] == "done"
+    result_call = [call for call in client.calls if call[1].endswith("/local-result")]
+    assert result_call[0][2]["generation"] == 3
 
 
 def test_run_local_job_artifact_failure_is_logged(tmp_path):

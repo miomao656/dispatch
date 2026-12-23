@@ -185,7 +185,7 @@ def test_reap_cas_and_failover_artifact_cleanup(manager, tmp_path, monkeypatch):
     manager.store.add_host("worker-c", ["linux"], 1, "t1", 1000, "/ws")
     manager.store.add_host("worker-a", ["linux"], 1, "t2", 1000, "/ws")
     manager.store.touch_host("worker-c", 1000)
-    manager.store.touch_host("worker-a", 1000)
+    manager.store.touch_host("worker-a", 1000, protocol=2)
     base = {"id": "bld-cas", "repo": "r", "cmd": '["x"]', "image": "i",
             "needs": '["linux"]', "requested": "auto", "tree_id": "t",
             "caches": "[]", "state": "running", "host": "worker-c",
@@ -208,13 +208,17 @@ def test_reap_cas_and_failover_artifact_cleanup(manager, tmp_path, monkeypatch):
     assert manager.reap(now=100) == []
     still = manager.store.get_job("bld-cas")
     assert still["state"] == "running" and still["lease_until"] == 1000
-    assert not os.path.exists(path)  # first-loss cleanup runs even though CAS lost
+    assert os.path.exists(path)  # requeue defers stale artifact removal until the next lease
 
     monkeypatch.setattr(manager, "_requeue_lost_worker", original)
     manager.store.update_job("bld-cas", lease_until=1)
     changed = manager.reap(now=200)
     assert changed and changed[0]["state"] == "pending_sync"
     assert changed[0]["host"] == "worker-a"
+    assert os.path.exists(path)
+    manager.store.update_job("bld-cas", state="ready")
+    lease = manager._lease(manager.store.get_host("worker-a"), 200)
+    assert lease["generation"] == 2 and not os.path.exists(path)
 
 
 def test_logs_omitted_from_list_and_metrics_are_gauges(manager, http_call):

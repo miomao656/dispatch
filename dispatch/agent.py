@@ -23,6 +23,7 @@ import shutil
 import subprocess
 import threading
 import time
+import urllib.parse
 import urllib.request
 
 from .artifacts import MAX_ARTIFACT_BYTES, collect_artifacts
@@ -213,6 +214,31 @@ def ensure_owner(path, uid):
             pass
 
 
+def resource_shares(lease, services=None):
+    """Return the CPU share and per-container memory shares for a job.
+
+    The job's CPU and memory values are a total budget when sidecars are
+    present. Memory remainder goes to the main container; every service gets
+    the same base share.
+    """
+    if services is None:
+        services = lease.get("services") or []
+    services = clean_services(services)
+    count = 1 + len(services)
+    cpus = lease.get("cpus")
+    cpu_share = float(cpus) / count if services and cpus is not None else cpus
+    memory = lease.get("memory_mb")
+    if services and memory is not None:
+        memory = int(memory)
+        share, remainder = divmod(memory, count)
+        if share < 1:
+            raise ValueError("memory_mb must provide at least 1 MiB per container")
+        memories = [share + remainder] + [share for _ in services]
+    else:
+        memories = [memory for _ in range(count)]
+    return cpu_share, memories
+
+
 def docker_cmd(lease, uid, cache_root, network=None):
     """Build the docker invocation for a lease; creates cache/workspace dirs.
 
@@ -229,6 +255,8 @@ def docker_cmd(lease, uid, cache_root, network=None):
     if network is not None and (
             not isinstance(network, str) or not network or network.startswith("-")):
         raise ValueError("invalid network")
+    services = clean_services(lease.get("services") or [])
+    cpu_share, memories = resource_shares(lease, services)
     os.makedirs(workspace, exist_ok=True)
     ensure_owner(workspace, uid)
     cmd = ["docker", "run", "--rm", "--init", "--name", "dispatch-" + job,
@@ -240,10 +268,10 @@ def docker_cmd(lease, uid, cache_root, network=None):
         cmd += ["-e", key]
     if network is not None:
         cmd += ["--network", network]
-    if lease.get("cpus"):
-        cmd += ["--cpus", str(lease["cpus"])]
+    if cpu_share:
+        cmd += ["--cpus", str(cpu_share)]
     if lease.get("memory_mb"):
-        memory = "%dM" % int(lease["memory_mb"])
+        memory = "%dM" % memories[0]
         cmd += ["--memory", memory, "--memory-swap", memory]
     for cache in lease.get("caches") or []:
         rel = safe_rel_path(cache.get("path", ""))
@@ -267,14 +295,20 @@ def service_cmd(lease, service, network):
         raise ValueError("invalid network")
     job = str(lease["job"])
     name = service["name"]
+    services = clean_services(lease.get("services") or [service])
+    if not any(item["name"] == name for item in services):
+        services.append(service)
+    service_index = next(index for index, item in enumerate(services)
+                         if item["name"] == name)
+    cpu_share, memories = resource_shares(lease, services)
     cmd = ["docker", "run", "-d", "--name", "dispatch-%s-%s" % (job, name),
            "--network", network, "--network-alias", name,
            "--label", "dispatch.managed=1", "--label", "dispatch.job=" + job,
            "--init", "--security-opt", "no-new-privileges", "--pids-limit", "2048"]
-    if lease.get("cpus"):
-        cmd += ["--cpus", str(lease["cpus"])]
+    if cpu_share:
+        cmd += ["--cpus", str(cpu_share)]
     if lease.get("memory_mb"):
-        memory = "%dM" % int(lease["memory_mb"])
+        memory = "%dM" % memories[service_index + 1]
         cmd += ["--memory", memory, "--memory-swap", memory]
     for key in sorted(service["env"]):
         cmd += ["-e", key]
@@ -473,7 +507,8 @@ class Agent:
                  runner=None, killer=None, ps=None, image_pruner=None,
                  image_prune_interval=3600, sleep=time.sleep, backend="docker",
                  command_runner=None, network_lister=None, network_remover=None,
-                 service_ready_timeout=60, clock=time.time):
+                 service_ready_timeout=60, clock=time.time, service_health_interval=5.0,
+                 service_health_failures=2, service_health_wait=None):
         if backend not in ("docker", "native"):
             raise ValueError("backend must be docker or native")
         self.name = name
@@ -502,7 +537,15 @@ class Agent:
         self.network_remover = network_remover or docker_network_rm
         self.service_ready_timeout = float(service_ready_timeout)
         self.service_poll_interval = 0.2
+        self.service_health_interval = float(service_health_interval)
+        if self.service_health_interval < 0:
+            raise ValueError("service_health_interval must be non-negative")
+        self.service_health_failures = int(service_health_failures)
+        if self.service_health_failures < 1:
+            raise ValueError("service_health_failures must be at least 1")
+        self.service_health_wait = service_health_wait
         self.running = set()
+        self._generations = {}
         self._lock = threading.RLock()
         self.stopped = threading.Event()
         self._cancel_events = {}
@@ -514,17 +557,24 @@ class Agent:
 
     # -- HTTP ----------------------------------------------------------
     def post(self, path, body, timeout=40):
+        headers = {"Content-Type": "application/json", "X-Dispatch-Host-Token": self.token}
+        if isinstance(body, dict) and body.get("generation") is not None:
+            headers["X-Dispatch-Generation"] = str(body["generation"])
         request = urllib.request.Request(
             self.server + path, data=json.dumps(body).encode(),
-            headers={"Content-Type": "application/json", "X-Dispatch-Host-Token": self.token})
+            headers=headers)
         with urllib.request.urlopen(request, timeout=timeout) as response:
             return json.loads(response.read() or b"{}")
 
     def post_bytes(self, path, data, timeout=120):
+        headers = {"Content-Type": "application/gzip", "X-Dispatch-Host-Token": self.token}
+        generation = urllib.parse.parse_qs(
+            urllib.parse.urlsplit(path).query).get("generation", [None])[0]
+        if generation is not None:
+            headers["X-Dispatch-Generation"] = generation
         request = urllib.request.Request(
             self.server + path, data=data,
-            headers={"Content-Type": "application/gzip",
-                     "X-Dispatch-Host-Token": self.token})
+            headers=headers)
         with urllib.request.urlopen(request, timeout=timeout) as response:
             return json.loads(response.read() or b"{}")
 
@@ -550,12 +600,27 @@ class Agent:
                     self.sleep(0.5 * (2 ** attempt))
         raise last
 
-    def _send_log(self, job_id, chunk):
+    def _send_log(self, job_id, chunk, generation=None):
         if chunk:
+            body = {"chunk": chunk}
+            if generation is not None:
+                body["generation"] = generation
             try:
-                self._post_retry("/v1/attempts/%s/log" % job_id, {"chunk": chunk})
+                self._post_retry("/v1/attempts/%s/log" % job_id, body)
             except Exception:
                 pass
+
+    def _report_service_states(self, job_id, states, generation=None):
+        """Best-effort sidecar observability; reporting never fails a job."""
+        if not states:
+            return
+        body = {"services": [dict(state) for state in states]}
+        if generation is not None:
+            body["generation"] = generation
+        try:
+            self.post("/v1/attempts/%s/services" % job_id, body)
+        except Exception:
+            pass
 
     def _command(self, cmd, timeout=30, env=None):
         if env:
@@ -621,6 +686,7 @@ class Agent:
             if job_id not in self._exited:
                 return False
             self.running.discard(job_id)
+            self._generations.pop(job_id, None)
             self._pending_cleanup.discard(job_id)
             self._pending_release.discard(job_id)
             self._exited.discard(job_id)
@@ -663,31 +729,22 @@ class Agent:
         max_attempts = (max(1, int(self.service_ready_timeout / interval) + 1)
                         if interval else 1)
         attempts = 0
-        last = ""
         while True:
             if self._cancelled(event):
                 raise _JobCancelled("job cancelled during service %s readiness" % name)
             if execute_deadline is not None and self.clock() >= execute_deadline:
                 raise TimeoutError("job execution deadline exceeded")
             remaining = deadline - self.clock()
-            if isinstance(service["ready"], list):
-                probe = ["docker", "exec", container] + list(service["ready"])
-            else:
-                probe = ["docker", "exec", container, "sh", "-c", service["ready"]]
+            probe = self._service_probe(service, container)
             try:
                 result = self._command(
                     probe, timeout=max(0.1, min(5.0, remaining if remaining > 0 else 0.1)))
-            except Exception as exc:
+            except Exception:
                 if execute_deadline is not None and self.clock() >= execute_deadline:
                     raise TimeoutError("job execution deadline exceeded") from None
-                detail = "%s; last probe output: %s" % (exc, last or "<none>")
-                raise RuntimeError("service %s readiness probe failed: %s" % (name, detail)) from None
+                raise RuntimeError("service %s readiness probe failed" % name) from None
             attempts += 1
             returncode = getattr(result, "returncode", 0)
-            output = "\n".join(part for part in (
-                getattr(result, "stdout", "") or "",
-                getattr(result, "stderr", "") or "") if part)
-            last = output.strip()[-500:] or "exit %s" % returncode
             if execute_deadline is not None and self.clock() >= execute_deadline:
                 raise TimeoutError("job execution deadline exceeded")
             if returncode == 0:
@@ -697,7 +754,9 @@ class Agent:
             if self._cancelled(event):
                 raise _JobCancelled("job cancelled during service %s readiness" % name)
             if self.clock() >= deadline or attempts >= max_attempts:
-                raise RuntimeError("service %s readiness failed: %s" % (name, last))
+                raise RuntimeError(
+                    "service %s readiness probe failed with exit code %s"
+                    % (name, returncode))
             self.sleep(min(interval, max(0.0, deadline - self.clock())))
 
     def _check_execute_deadline(self, deadline):
@@ -715,26 +774,175 @@ class Agent:
         self._check_execute_deadline(deadline)
         return result
 
-    def _start_services(self, lease, services, network, event, execute_deadline=None):
+    def _service_probe(self, service, container):
+        if isinstance(service["ready"], list):
+            return ["docker", "exec", container] + list(service["ready"])
+        return ["docker", "exec", container, "sh", "-c", service["ready"]]
+
+    def _start_services(self, lease, services, network, event, execute_deadline=None,
+                        service_states=None):
         job_id = lease["job"]
-        self._track_network(job_id, network)
-        result = self._setup_command([
-            "docker", "network", "create", "--label", "dispatch.managed=1",
-            "--label", "dispatch.job=" + str(job_id), network], execute_deadline)
-        if getattr(result, "returncode", 0) != 0:
-            detail = (getattr(result, "stderr", "") or getattr(result, "stdout", "") or "").strip()
-            raise RuntimeError("could not create Docker network %s: %s" % (network, detail))
-        for service in services:
-            name = service["name"]
-            container = "dispatch-%s-%s" % (job_id, name)
-            self._track_service(job_id, container)
-            result = self._setup_command(service_cmd(lease, service, network),
-                                         execute_deadline, env=service["env"])
+        states = service_states if service_states is not None else [
+            {"name": service["name"], "state": "starting"} for service in services]
+        generation = int(lease.get("generation") or 1)
+        self._report_service_states(job_id, states, generation=generation)
+        try:
+            self._track_network(job_id, network)
+            result = self._setup_command([
+                "docker", "network", "create", "--label", "dispatch.managed=1",
+                "--label", "dispatch.job=" + str(job_id), network], execute_deadline)
             if getattr(result, "returncode", 0) != 0:
                 detail = (getattr(result, "stderr", "") or
                           getattr(result, "stdout", "") or "").strip()
-                raise RuntimeError("service %s failed to start: %s" % (name, detail))
-            self._wait_ready(job_id, service, container, event, execute_deadline)
+                raise RuntimeError("could not create Docker network %s: %s" % (network, detail))
+            for index, service in enumerate(services):
+                name = service["name"]
+                container = "dispatch-%s-%s" % (job_id, name)
+                self._track_service(job_id, container)
+                result = self._setup_command(service_cmd(lease, service, network),
+                                             execute_deadline, env=service["env"])
+                if getattr(result, "returncode", 0) != 0:
+                    detail = (getattr(result, "stderr", "") or
+                              getattr(result, "stdout", "") or "").strip()
+                    raise RuntimeError("service %s failed to start: %s" % (name, detail))
+                self._wait_ready(job_id, service, container, event, execute_deadline)
+                states[index] = {"name": name, "state": "ready"}
+                self._report_service_states(job_id, states, generation=generation)
+        except Exception as exc:
+            for state in states:
+                if state["state"] != "ready":
+                    state.update({"state": "failed", "detail": "service setup failed"})
+            self._report_service_states(job_id, states, generation=generation)
+            raise
+        return states
+
+    def _preflight_cleanup(self, job_id):
+        """Remove stale labelled Docker identities before a retry starts."""
+        job_id = str(job_id)
+        errors = []
+        containers = []
+        networks = []
+        try:
+            result = self._command([
+                "docker", "ps", "-a", "--filter", "label=dispatch.managed=1",
+                "--filter", "label=dispatch.job=" + job_id,
+                "--format", "{{.Names}}"], timeout=30)
+            if getattr(result, "returncode", 0) != 0:
+                detail = (getattr(result, "stderr", "") or
+                          getattr(result, "stdout", "") or "container listing failed").strip()
+                errors.append(detail)
+            else:
+                containers = [line.strip() for line in
+                              (getattr(result, "stdout", "") or "").splitlines()
+                              if line.strip()]
+        except Exception as exc:
+            errors.append("container listing failed: %s" % exc)
+        try:
+            result = self._command([
+                "docker", "network", "ls", "--filter", "label=dispatch.managed=1",
+                "--filter", "label=dispatch.job=" + job_id,
+                "--format", "{{.Name}}"], timeout=30)
+            if getattr(result, "returncode", 0) != 0:
+                detail = (getattr(result, "stderr", "") or
+                          getattr(result, "stdout", "") or "network listing failed").strip()
+                errors.append(detail)
+            else:
+                networks = [line.strip() for line in
+                            (getattr(result, "stdout", "") or "").splitlines()
+                            if line.strip()]
+        except Exception as exc:
+            errors.append("network listing failed: %s" % exc)
+        for name in containers:
+            try:
+                removed = self.killer(name)
+            except Exception as exc:
+                errors.append("could not remove container %s: %s" % (name, exc))
+            else:
+                if removed is False:
+                    errors.append("could not remove container %s" % name)
+        for name in networks:
+            try:
+                removed = self.network_remover(name)
+            except Exception as exc:
+                errors.append("could not remove network %s: %s" % (name, exc))
+            else:
+                if removed is False:
+                    errors.append("could not remove network %s" % name)
+        if errors:
+            raise RuntimeError("preflight cleanup failed for job %s: %s"
+                               % (job_id, "; ".join(errors)))
+
+    def _service_health_monitor(self, job_id, services, states, stop_event, on_line,
+                                service_failure, wait=None, generation=None):
+        failures = {service["name"]: 0 for service in services}
+        wait = wait or self.service_health_wait or stop_event.wait
+        while not stop_event.is_set():
+            try:
+                stopped = wait(self.service_health_interval)
+            except Exception:
+                return
+            if stopped or stop_event.is_set():
+                return
+            for index, service in enumerate(services):
+                if stop_event.is_set():
+                    return
+                name = service["name"]
+                container = "dispatch-%s-%s" % (job_id, name)
+                try:
+                    result = self._command(self._service_probe(service, container), timeout=5)
+                    returncode = getattr(result, "returncode", 0)
+                    detail = "exit %s" % returncode
+                except Exception:
+                    returncode = 1
+                    detail = "probe failed"
+                if returncode == 0:
+                    failures[name] = 0
+                    continue
+                failures[name] += 1
+                if failures[name] < self.service_health_failures:
+                    continue
+                service_failure[name] = detail
+                state = {"name": name, "state": "unhealthy",
+                         "detail": "health probe failed"}
+                if index < len(states):
+                    states[index] = state
+                else:
+                    states.append(state)
+                self._report_service_states(job_id, states, generation=generation)
+                on_line("agent error: service %s became unhealthy during job\n" % name)
+                with self._lock:
+                    cancel_event = self._cancel_events.get(job_id)
+                    if cancel_event is not None:
+                        cancel_event.set()
+                try:
+                    self.killer("dispatch-" + str(job_id))
+                except Exception as exc:
+                    on_line("agent error: could not kill main container after service %s "
+                            "failure: %s\n" % (name, exc))
+                return
+
+    def _start_service_health_monitor(self, job_id, services, states, on_line,
+                                      service_failure, generation=None):
+        stop_event = threading.Event()
+        thread = threading.Thread(
+            target=self._service_health_monitor,
+            args=(job_id, services, states, stop_event, on_line, service_failure),
+            kwargs={"wait": self.service_health_wait, "generation": generation}, daemon=True,
+            name="dispatch-service-health-" + str(job_id))
+        thread.start()
+        return thread, stop_event
+
+    @staticmethod
+    def _stop_service_health(thread, stop_event):
+        if thread is not None:
+            stop_event.set()
+            thread.join()
+
+    def _mark_services_stopped(self, job_id, states, generation=None):
+        for state in states:
+            if state.get("state") not in ("unhealthy", "failed"):
+                state["state"] = "stopped"
+        self._report_service_states(job_id, states, generation=generation)
 
     # -- lease lifecycle -------------------------------------------------
     def heartbeat_once(self):
@@ -743,12 +951,18 @@ class Agent:
         reply = self.post("/v1/hosts/%s/heartbeat" % self.name,
                           {"running": running, "slots": self.slots,
                            "labels": self.labels,
-                           "workspace_root": self.workspace_root})
+                           "workspace_root": self.workspace_root,
+                           "backend": self.backend, "protocol": 2})
         for job_id in reply.get("cancel") or []:
             self.kill(job_id)
         lease = reply.get("lease")
         if lease:
-            self.start(lease)
+            try:
+                self.start(lease)
+            except RuntimeError as exc:
+                self._send_log(lease["job"], "agent error: %s\n" % exc,
+                               generation=int(lease.get("generation") or 1))
+                raise
         return lease
 
     def kill(self, job_id):
@@ -768,11 +982,21 @@ class Agent:
         self._cleanup_services(job_id)
 
     def start(self, lease):
+        job_id = lease["job"]
+        generation = int(lease.get("generation") or 1)
         with self._lock:
-            if lease["job"] in self.running or len(self.running) >= self.slots:
+            if job_id in self.running:
+                active_generation = self._generations.get(job_id, 1)
+                if active_generation != generation:
+                    raise RuntimeError(
+                        "job %s is still active for generation %s; refusing generation %s"
+                        % (job_id, active_generation, generation))
                 return
-            self.running.add(lease["job"])
-            self._cancel_events[lease["job"]] = threading.Event()
+            if len(self.running) >= self.slots:
+                return
+            self.running.add(job_id)
+            self._generations[job_id] = generation
+            self._cancel_events[job_id] = threading.Event()
         thread = threading.Thread(target=self._run_and_forget, args=(lease,), daemon=True)
         thread.start()
 
@@ -787,6 +1011,7 @@ class Agent:
             return self._execute_native(lease)
         started = self.clock()
         job_id = lease["job"]
+        generation = int(lease.get("generation") or 1)
         timeout_s = lease.get("timeout_s")
         timeout_display = 600 if timeout_s is None else timeout_s
         deadline = started + (float(timeout_s) if timeout_s is not None else 600.0)
@@ -800,26 +1025,52 @@ class Agent:
             lease = dict(lease, workspace=os.path.join(root, job_id))
         workspace = lease["workspace"]
         buffer = []
+        buffer_lock = threading.Lock()
 
         def on_line(line):
-            buffer.append(line)
-            if len(buffer) >= 20:
-                self._send_log(job_id, "".join(buffer))
+            chunk = None
+            with buffer_lock:
+                buffer.append(line)
+                if len(buffer) >= 20:
+                    chunk = "".join(buffer)
+                    del buffer[:]
+            if chunk is not None:
+                self._send_log(job_id, chunk, generation=generation)
+
+        def flush_buffer():
+            with buffer_lock:
+                if not buffer:
+                    return
+                chunk = "".join(buffer)
                 del buffer[:]
+            self._send_log(job_id, chunk, generation=generation)
 
         cmd = None
         network = None
         services = []
         env = {}
+        service_states = []
+        services_started = False
+        service_failure = {}
+        health_thread = None
+        health_stop = None
+        stopped_reported = False
         try:
             try:
                 env = clean_env(lease["env"] if "env" in lease else {})
                 services = clean_services(lease["services"] if "services" in lease else [])
                 if self._cancelled(event):
                     raise _JobCancelled("job cancelled before container start")
+                if int(lease.get("generation") or 1) > 1:
+                    self._preflight_cleanup(job_id)
                 if services:
                     network = "dispatch-%s-net" % job_id
-                    self._start_services(lease, services, network, event, deadline)
+                    service_states = [
+                        {"name": service["name"], "state": "starting"}
+                        for service in services]
+                    services_started = True
+                    self._start_services(lease, services, network, event, deadline,
+                                         service_states=service_states)
                 if network is None:
                     cmd = docker_cmd(lease, self.uid, self.cache_root)
                 else:
@@ -837,6 +1088,10 @@ class Agent:
                 if _supports_keyword(self.runner, "cancel_event"):
                     runner_kwargs["cancel_event"] = event
                 self._track_service(job_id, "dispatch-" + str(job_id))
+                if services:
+                    health_thread, health_stop = self._start_service_health_monitor(
+                        job_id, services, service_states, on_line, service_failure,
+                        generation=generation)
                 try:
                     exit_code = self.runner(cmd, on_line, runner_timeout, **runner_kwargs)
                     if self.clock() >= deadline:
@@ -851,35 +1106,44 @@ class Agent:
                     else:
                         on_line("agent error: %s\n" % exc)
                         exit_code = 125
+                finally:
+                    self._stop_service_health(health_thread, health_stop)
             except TimeoutError:
                 on_line("agent: job timed out after %ss\n" % timeout_display)
                 exit_code = 124
             except Exception as exc:
                 on_line("agent error: %s\n" % exc)
                 exit_code = 125
+            if service_failure:
+                exit_code = 125
             self._cleanup_services(job_id)
-            if buffer:
-                self._send_log(job_id, "".join(buffer))
-                del buffer[:]
+            if services_started and not stopped_reported:
+                self._mark_services_stopped(job_id, service_states, generation=generation)
+                stopped_reported = True
+            flush_buffer()
             if lease.get("artifact_patterns"):
                 try:
                     bundle = collect_artifacts(workspace, lease["artifact_patterns"],
                                                MAX_ARTIFACT_BYTES)
                     if bundle:
-                        self._post_bytes_retry("/v1/attempts/%s/artifact" % job_id, bundle)
+                        path = "/v1/attempts/%s/artifact" % job_id
+                        path += "?generation=%s" % generation
+                        self._post_bytes_retry(path, bundle)
                 except Exception as exc:
                     on_line("agent: artifact upload failed: %s\n" % exc)
-            if buffer:
-                self._send_log(job_id, "".join(buffer))
+            flush_buffer()
             # Remove the workspace before reporting finish, so a client that
             # observes the terminal state never races a lingering directory.
             remove_workspace(self.workspace_root, workspace)
-            self._post_retry("/v1/attempts/%s/finish" % job_id,
-                             {"exit": exit_code,
-                              "duration": round(self.clock() - started, 2)})
+            finish = {"exit": exit_code, "duration": round(self.clock() - started, 2)}
+            finish["generation"] = generation
+            self._post_retry("/v1/attempts/%s/finish" % job_id, finish)
             return exit_code
         finally:
+            self._stop_service_health(health_thread, health_stop)
             cleaned = self._cleanup_services(job_id)
+            if services_started and not stopped_reported:
+                self._mark_services_stopped(job_id, service_states, generation=generation)
             with self._lock:
                 if cleaned and self._cancel_events.get(job_id) is event:
                     self._cancel_events.pop(job_id, None)
@@ -891,6 +1155,7 @@ class Agent:
     def _execute_native(self, lease):
         started = time.time()
         job_id = lease["job"]
+        generation = int(lease.get("generation") or 1)
         with self._lock:
             event = self._cancel_events.get(job_id)
             if event is None:
@@ -902,12 +1167,25 @@ class Agent:
         workspace = lease["workspace"]
         try:
             buffer = []
+            buffer_lock = threading.Lock()
 
             def on_line(line):
-                buffer.append(line)
-                if len(buffer) >= 20:
-                    self._send_log(job_id, "".join(buffer))
+                chunk = None
+                with buffer_lock:
+                    buffer.append(line)
+                    if len(buffer) >= 20:
+                        chunk = "".join(buffer)
+                        del buffer[:]
+                if chunk is not None:
+                    self._send_log(job_id, chunk, generation=generation)
+
+            def flush_buffer():
+                with buffer_lock:
+                    if not buffer:
+                        return
+                    chunk = "".join(buffer)
                     del buffer[:]
+                self._send_log(job_id, chunk, generation=generation)
 
             def on_proc(proc):
                 with self._lock:
@@ -937,23 +1215,22 @@ class Agent:
             except Exception as exc:  # pragma: no cover - defensive
                 on_line("agent error: %s\n" % exc)
                 exit_code = 125
-            if buffer:
-                self._send_log(job_id, "".join(buffer))
-                del buffer[:]
+            flush_buffer()
             if lease.get("artifact_patterns"):
                 try:
                     bundle = collect_artifacts(workspace, lease["artifact_patterns"],
                                                MAX_ARTIFACT_BYTES)
                     if bundle:
-                        self._post_bytes_retry("/v1/attempts/%s/artifact" % job_id, bundle)
+                        path = "/v1/attempts/%s/artifact" % job_id
+                        path += "?generation=%s" % generation
+                        self._post_bytes_retry(path, bundle)
                 except Exception as exc:
                     on_line("agent: artifact upload failed: %s\n" % exc)
-            if buffer:
-                self._send_log(job_id, "".join(buffer))
+            flush_buffer()
             remove_workspace(self.workspace_root, workspace)
-            self._post_retry("/v1/attempts/%s/finish" % job_id,
-                             {"exit": exit_code,
-                              "duration": round(time.time() - started, 2)})
+            finish = {"exit": exit_code, "duration": round(time.time() - started, 2)}
+            finish["generation"] = generation
+            self._post_retry("/v1/attempts/%s/finish" % job_id, finish)
             return exit_code
         finally:
             with self._lock:
@@ -1025,13 +1302,14 @@ def cli_main(argv=None):  # pragma: no cover - entry point
     parser.add_argument("--cache-max-mb", type=int, default=4096)
     parser.add_argument("--workspace-ttl", type=int, default=1800)
     parser.add_argument("--backend", choices=("docker", "native"), default="docker")
+    parser.add_argument("--service-health-interval", type=float, default=5.0)
     parser.add_argument("--once", type=int, default=None)
     args = parser.parse_args(argv)
     Agent(name=args.name, server=args.server, token=args.token, slots=args.slots,
           labels=args.labels.split(","), uid=args.uid, cache_root=args.cache_root,
           workspace_root=args.workspace_root, heartbeat=args.heartbeat,
           cache_max_mb=args.cache_max_mb, workspace_ttl=args.workspace_ttl,
-          backend=args.backend
+          backend=args.backend, service_health_interval=args.service_health_interval
           ).run_forever(args.once)
     return 0
 

@@ -1,5 +1,6 @@
 import os
 import io
+import json
 import tarfile
 import threading
 import time
@@ -104,6 +105,35 @@ def test_post_bytes_uses_host_token(monkeypatch):
                     "host": "tok"}
 
 
+def test_attempt_post_headers_carry_generation(monkeypatch):
+    seen = []
+
+    class Response:
+        def read(self):
+            return b'{"ok": true}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(request, timeout):
+        headers = {key.lower(): value for key, value in request.header_items()}
+        seen.append((request.full_url, headers.get("x-dispatch-generation")))
+        return Response()
+
+    monkeypatch.setattr(agent_mod.urllib.request, "urlopen", fake_urlopen)
+    agent = agent_mod.Agent("worker-c", "http://srv", "tok")
+    assert agent.post("/v1/attempts/bld-1/log", {"generation": 2, "chunk": "x"}) == {
+        "ok": True}
+    assert agent.post_bytes("/v1/attempts/bld-1/artifact?generation=3", b"abc") == {
+        "ok": True}
+    assert seen == [
+        ("http://srv/v1/attempts/bld-1/log", "2"),
+        ("http://srv/v1/attempts/bld-1/artifact?generation=3", "3")]
+
+
 def test_execute_collects_artifacts_before_finish(tmp_path):
     posts, uploads = [], []
     agent = agent_mod.Agent("worker-c", "http://srv", "tok", cache_root=str(tmp_path / "cache"),
@@ -116,11 +146,31 @@ def test_execute_collects_artifacts_before_finish(tmp_path):
     (workspace / "junit.xml").write_text("<testsuite tests='1'/>")
     lease_data = dict(lease(str(workspace)), artifact_patterns=["junit.xml"])
     assert agent.execute(lease_data) == 0
-    assert uploads and uploads[0][0].endswith("/attempts/bld-1/artifact")
+    assert uploads and uploads[0][0].split("?")[0].endswith("/attempts/bld-1/artifact")
     with tarfile.open(fileobj=io.BytesIO(uploads[0][1]), mode="r:gz") as archive:
         assert archive.getnames() == ["junit.xml"]
     assert posts[-1][0].endswith("/finish")
     assert not workspace.exists()
+
+
+def test_attempt_requests_carry_lease_generation(tmp_path):
+    posts, uploads = [], []
+    workspace = tmp_path / "ws" / "bld-1"
+    workspace.mkdir(parents=True)
+    (workspace / "junit.xml").write_text("<testsuite tests='1'/>")
+    agent = agent_mod.Agent(
+        "worker-c", "http://srv", "tok", cache_root=str(tmp_path / "cache"),
+        workspace_root=str(tmp_path / "ws"),
+        runner=lambda cmd, on_line, timeout=None, env=None, cancel_event=None: (
+            on_line("hello\n") or 0))
+    agent.post = lambda path, body, timeout=40: posts.append((path, body)) or {}
+    agent.post_bytes = lambda path, data, timeout=120: uploads.append((path, data)) or {}
+    data = dict(lease(str(workspace)), generation=1, artifact_patterns=["junit.xml"])
+    assert agent.execute(data) == 0
+    assert any(path.endswith("/log") and body["generation"] == 1
+               for path, body in posts)
+    assert posts[-1][0].endswith("/finish") and posts[-1][1]["generation"] == 1
+    assert uploads[0][0].endswith("?generation=1")
 
 
 def test_execute_artifact_failures_are_logged(tmp_path):
@@ -534,7 +584,7 @@ def test_native_agent_execute_streams_artifacts_and_cleans(tmp_path):
     logs = "".join(body["chunk"] for path, body in posts if path.endswith("/log"))
     assert "native-ok" in logs and "cache-ok" in logs
     assert posts[-1][0].endswith("/finish") and posts[-1][1]["exit"] == 0
-    assert bundles and bundles[0][0].endswith("/artifact")
+    assert bundles and bundles[0][0].split("?")[0].endswith("/artifact")
     assert not (tmp_path / "ws" / "bld-1").exists()
     assert (tmp_path / "cache" / "rust").is_dir()
 
@@ -703,6 +753,46 @@ def test_heartbeat_advertises_workspace_root():
     agent.post = lambda path, body, timeout=40: sent.update(body) or {"lease": None}
     agent.heartbeat_once()
     assert sent["workspace_root"] == "/srv/dispatch/ws"
+    assert sent["backend"] == "docker"
+    assert sent["protocol"] == 2
+
+
+def test_start_rejects_different_generation_for_active_job():
+    agent = agent_mod.Agent("worker-c", "http://srv", "tok", slots=1)
+    entered, release = threading.Event(), threading.Event()
+
+    def execute(lease):
+        entered.set()
+        release.wait(1)
+
+    agent.execute = execute
+    agent.start({"job": "bld-1", "generation": 1})
+    assert entered.wait(1)
+    agent.start({"job": "bld-1", "generation": 1})
+    with pytest.raises(RuntimeError, match="refusing generation 2"):
+        agent.start({"job": "bld-1", "generation": 2})
+    assert agent.running == {"bld-1"}
+    release.set()
+    for _ in range(100):
+        if not agent.running:
+            break
+        time.sleep(0.01)
+    assert not agent.running
+
+
+def test_heartbeat_reports_duplicate_generation_error():
+    agent = agent_mod.Agent("worker-c", "http://srv", "tok")
+    agent.running = {"bld-1"}
+    agent._generations["bld-1"] = 1
+    agent.post = lambda *args, **kwargs: {
+        "lease": {"job": "bld-1", "generation": 2}}
+    sent = []
+    agent._send_log = lambda job_id, chunk, generation=None: sent.append(
+        (job_id, chunk, generation))
+    with pytest.raises(RuntimeError, match="refusing generation 2"):
+        agent.heartbeat_once()
+    assert sent and sent[0][0] == "bld-1" and sent[0][2] == 2
+    assert "refusing generation 2" in sent[0][1]
 
 
 def test_execute_forces_windows_inside_agent_root(tmp_path):
@@ -754,9 +844,9 @@ def test_docker_cmd_env_network_and_service_command(tmp_path):
     assert "--user" not in service_cmd and "--cap-drop" not in service_cmd
     limited = agent_mod.service_cmd(dict(data, cpus=1.5, memory_mb=256),
                                     data["services"][0], "dispatch-bld-1-net")
-    assert limited[limited.index("--cpus") + 1] == "1.5"
-    assert limited[limited.index("--memory") + 1] == "256M"
-    assert limited[limited.index("--memory-swap") + 1] == "256M"
+    assert limited[limited.index("--cpus") + 1] == "0.75"
+    assert limited[limited.index("--memory") + 1] == "128M"
+    assert limited[limited.index("--memory-swap") + 1] == "128M"
     with pytest.raises(ValueError):
         agent_mod.docker_cmd(dict(data, env={"BAD-NAME": "x"}), 1000, str(tmp_path / "c"))
     with pytest.raises(ValueError):
@@ -782,13 +872,15 @@ def test_services_start_ready_job_and_cleanup(tmp_path):
         network_remover=removed_networks.append, killer=killed.append,
         runner=lambda cmd, on_line, timeout=None, env=None, cancel_event=None: job_commands.append(cmd) or 0)
     agent.post = lambda path, body, timeout=40: posts.append((path, body)) or {}
-    assert agent.execute(service_lease(tmp_path / "ws" / "bld-1")) == 0
+    assert agent.execute(service_lease(tmp_path / "ws" / "bld-1", generation=1)) == 0
     assert len(job_commands) == 1
     assert job_commands[0][job_commands[0].index("--network") + 1] == "dispatch-bld-1-net"
     probe = next(cmd for cmd in calls if cmd[:2] == ["docker", "exec"])
     assert probe == ["docker", "exec", "dispatch-bld-1-db", "pg_isready", "-U", "db"]
     assert killed == ["dispatch-bld-1", "dispatch-bld-1-db"]
     assert removed_networks == ["dispatch-bld-1-net"]
+    assert all(body["generation"] == 1 for path, body in posts
+               if path.endswith("/services"))
     assert posts[-1][0].endswith("/finish") and posts[-1][1]["exit"] == 0
 
 
@@ -815,6 +907,8 @@ def test_service_startup_failure_cleans_up_without_job(tmp_path):
     logs = "".join(body.get("chunk", "") for path, body in posts if path.endswith("/log"))
     assert "agent error:" in logs and "service db failed to start" in logs
     assert "startup boom" in logs
+    final_states = [body for path, body in posts if path.endswith("/services")][-1]
+    assert final_states["services"][0]["state"] == "failed"
 
 
 def test_network_create_failure_cleans_up(tmp_path):
@@ -882,7 +976,8 @@ def test_service_probe_exception_reports_service(tmp_path):
     agent.post = lambda path, body, timeout=40: posts.append((path, body)) or {}
     assert agent.execute(service_lease(tmp_path / "ws" / "bld-1")) == 125
     logs = "".join(body.get("chunk", "") for path, body in posts if path.endswith("/log"))
-    assert "service db readiness probe failed" in logs and "probe unavailable" in logs
+    assert "service db readiness probe failed" in logs
+    assert "probe unavailable" not in logs
     assert removed_networks == ["dispatch-bld-1-net"]
 
 
@@ -1673,3 +1768,398 @@ def test_docker_kill_status_absent_and_timeout(monkeypatch):
 
     monkeypatch.setattr(agent_mod.subprocess, "run", timeout)
     assert agent_mod.docker_kill("dispatch-x") is False
+
+
+def test_resource_budget_is_shared_across_main_and_sidecars(tmp_path):
+    data = service_lease(tmp_path / "ws" / "bld-1", cpus=3, memory_mb=256)
+    data["services"].append({"name": "cache", "image": "redis:7", "env": {},
+                             "ready": ["redis-cli", "ping"]})
+    main = agent_mod.docker_cmd(data, uid=1000, cache_root=str(tmp_path / "cache"))
+    services = [agent_mod.service_cmd(data, service, "net") for service in data["services"]]
+    commands = [main] + services
+    assert [cmd[cmd.index("--cpus") + 1] for cmd in commands] == ["1.0", "1.0", "1.0"]
+    memories = [int(cmd[cmd.index("--memory") + 1][:-1]) for cmd in commands]
+    assert memories == [86, 85, 85]
+    assert sum(memories) == 256
+    assert sum(float(cmd[cmd.index("--cpus") + 1]) for cmd in commands) == 3.0
+    with pytest.raises(ValueError, match="at least 1 MiB"):
+        agent_mod.docker_cmd(dict(data, memory_mb=2), 1000, str(tmp_path / "cache"))
+
+
+def test_retry_preflight_cleans_stale_docker_identities(tmp_path):
+    calls, killed, removed_networks = [], [], []
+
+    def command(cmd, timeout=None, env=None):
+        calls.append(cmd)
+        if cmd[:2] == ["docker", "ps"]:
+            return command_result(stdout="stale-container\n")
+        if cmd[:3] == ["docker", "network", "ls"]:
+            return command_result(stdout="stale-network\n")
+        raise AssertionError(cmd)
+
+    agent = agent_mod.Agent(
+        "worker-c", "http://srv", "tok", cache_root=str(tmp_path / "cache"),
+        workspace_root=str(tmp_path / "ws"), command_runner=command,
+        killer=lambda name: killed.append(name) or True,
+        network_remover=lambda name: removed_networks.append(name) or True,
+        runner=lambda cmd, on_line, timeout=None, env=None, cancel_event=None: 0)
+    agent.post = lambda *args, **kwargs: {}
+    data = dict(lease(str(tmp_path / "ws" / "bld-1")), generation=2)
+    assert agent.execute(data) == 0
+    assert calls[0][:2] == ["docker", "ps"] and calls[1][:3] == ["docker", "network", "ls"]
+    assert killed[0] == "stale-container" and removed_networks == ["stale-network"]
+
+
+def test_first_attempt_skips_retry_preflight(tmp_path):
+    calls = []
+
+    def command(cmd, timeout=None, env=None):
+        calls.append(cmd)
+        raise AssertionError("first attempt must not list stale resources")
+
+    agent = agent_mod.Agent(
+        "worker-c", "http://srv", "tok", cache_root=str(tmp_path / "cache"),
+        workspace_root=str(tmp_path / "ws"), command_runner=command,
+        runner=lambda cmd, on_line, timeout=None, env=None, cancel_event=None: 0)
+    agent.post = lambda *args, **kwargs: {}
+    assert agent.execute(lease(str(tmp_path / "ws" / "bld-1"))) == 0
+    assert calls == []
+
+
+def test_retry_preflight_failure_blocks_start_and_reports_125(tmp_path):
+    job_calls, posts = [], []
+
+    def command(cmd, timeout=None, env=None):
+        if cmd[:2] == ["docker", "ps"]:
+            return command_result(stdout="stale-container\n")
+        if cmd[:3] == ["docker", "network", "ls"]:
+            return command_result()
+        raise AssertionError(cmd)
+
+    agent = agent_mod.Agent(
+        "worker-c", "http://srv", "tok", cache_root=str(tmp_path / "cache"),
+        workspace_root=str(tmp_path / "ws"), command_runner=command,
+        killer=lambda name: False, network_remover=lambda name: True,
+        runner=lambda *args, **kwargs: job_calls.append(args))
+    agent.post = lambda path, body, timeout=40: posts.append((path, body)) or {}
+    data = dict(lease(str(tmp_path / "ws" / "bld-1")), generation=2)
+    assert agent.execute(data) == 125
+    assert not job_calls
+    logs = "".join(body.get("chunk", "") for path, body in posts if path.endswith("/log"))
+    assert "agent error:" in logs and "preflight cleanup failed" in logs
+    assert "stale-container" in logs
+
+
+def test_service_health_monitor_requires_two_failures_and_kills_main():
+    service = service_lease("/tmp/unused")["services"][0]
+    results = iter([
+        command_result(1, stdout="first crash"),
+        command_result(0),
+        command_result(1, stdout="second crash"),
+        command_result(1, stdout="persistent crash"),
+    ])
+    killed, posts, lines = [], [], []
+
+    def command(cmd, timeout=None, env=None):
+        return next(results)
+
+    agent = agent_mod.Agent("worker-c", "http://srv", "tok", command_runner=command,
+                            killer=lambda name: killed.append(name) or True)
+    agent.post = lambda path, body, timeout=40: posts.append((path, body)) or {}
+    states = [{"name": "db", "state": "ready"}]
+    waits = iter([False, False, False, False])
+    failure = {}
+    agent._service_health_monitor(
+        "bld-1", [service], states, threading.Event(), lines.append, failure,
+        wait=lambda _: next(waits))
+    assert failure == {"db": "exit 1"}
+    assert killed == ["dispatch-bld-1"]
+    assert states[0]["state"] == "unhealthy"
+    assert lines == ["agent error: service db became unhealthy during job\n"]
+    assert any(path.endswith("/services") and body["services"][0]["state"] == "unhealthy"
+               for path, body in posts)
+
+
+def test_service_failure_kills_main_and_overrides_exit(tmp_path):
+    ready_probes = 0
+    monitor_probes = 0
+    killed_event = threading.Event()
+    killed, posts, threads = [], [], []
+
+    def command(cmd, timeout=None, env=None):
+        nonlocal ready_probes, monitor_probes
+        if cmd[:3] == ["docker", "network", "create"] or cmd[:2] == ["docker", "run"]:
+            return command_result()
+        if cmd[:2] == ["docker", "exec"]:
+            if not ready_probes:
+                ready_probes += 1
+                return command_result()
+            monitor_probes += 1
+            return command_result(1, stdout="db crashed")
+        raise AssertionError(cmd)
+
+    def health_wait(_):
+        return monitor_probes >= 2
+
+    def killer(name):
+        killed.append(name)
+        if name == "dispatch-bld-1":
+            killed_event.set()
+        return True
+
+    def runner(cmd, on_line, timeout=None, env=None, cancel_event=None):
+        assert killed_event.wait(1)
+        return 0
+
+    agent = agent_mod.Agent(
+        "worker-c", "http://srv", "tok", cache_root=str(tmp_path / "cache"),
+        workspace_root=str(tmp_path / "ws"), command_runner=command, killer=killer,
+        runner=runner, service_health_wait=health_wait)
+    original_start = agent._start_service_health_monitor
+
+    def start_monitor(*args, **kwargs):
+        result = original_start(*args, **kwargs)
+        threads.append(result[0])
+        return result
+
+    agent._start_service_health_monitor = start_monitor
+    agent.post = lambda path, body, timeout=40: posts.append((path, body)) or {}
+    assert agent.execute(service_lease(tmp_path / "ws" / "bld-1")) == 125
+    assert killed[0] == "dispatch-bld-1" and not threads[0].is_alive()
+    logs = "".join(body.get("chunk", "") for path, body in posts if path.endswith("/log"))
+    assert "agent error: service db became unhealthy during job\n" in logs
+    assert "db crashed" not in logs
+    assert any(path.endswith("/services") and body["services"][0]["state"] == "unhealthy"
+               for path, body in posts)
+    finish = [body for path, body in posts if path.endswith("/finish")][-1]
+    assert finish["exit"] == 125
+    final_states = [body for path, body in posts if path.endswith("/services")][-1]
+    assert final_states["services"][0]["state"] == "unhealthy"
+
+
+def test_healthy_service_monitor_stops_and_reporting_is_best_effort(tmp_path, monkeypatch):
+    threads = []
+
+    def command(cmd, timeout=None, env=None):
+        return command_result()
+
+    agent = agent_mod.Agent(
+        "worker-c", "http://srv", "tok", cache_root=str(tmp_path / "cache"),
+        workspace_root=str(tmp_path / "ws"), command_runner=command,
+        killer=lambda name: None, network_remover=lambda name: None,
+        runner=lambda cmd, on_line, timeout=None, env=None, cancel_event=None: 0,
+        service_health_wait=lambda _: True)
+    original_start = agent._start_service_health_monitor
+
+    def start_monitor(*args, **kwargs):
+        result = original_start(*args, **kwargs)
+        threads.append(result[0])
+        return result
+
+    agent._start_service_health_monitor = start_monitor
+
+    def post(path, body, timeout=40):
+        if path.endswith("/services"):
+            raise OSError("observability unavailable")
+        return {}
+
+    agent.post = post
+    assert agent.execute(service_lease(tmp_path / "ws" / "bld-1")) == 0
+    assert threads and not threads[0].is_alive()
+
+    no_services = agent_mod.Agent(
+        "worker-c", "http://srv", "tok", cache_root=str(tmp_path / "cache"),
+        workspace_root=str(tmp_path / "ws"),
+        runner=lambda cmd, on_line, timeout=None, env=None, cancel_event=None: 0)
+    no_services.post = lambda *args, **kwargs: {}
+    monkeypatch.setattr(no_services, "_start_service_health_monitor",
+                        lambda *args: (_ for _ in ()).throw(AssertionError("unexpected monitor")))
+    assert no_services.execute(lease(str(tmp_path / "ws" / "bld-2"))) == 0
+
+
+def test_resource_shares_default_and_service_command_append(tmp_path):
+    data = service_lease(tmp_path / "ws" / "bld-1", cpus=2, memory_mb=128)
+    cpu, memories = agent_mod.resource_shares(data)
+    assert cpu == 1.0 and memories == [64, 64]
+    extra = {"name": "cache", "image": "redis:7", "env": {}, "ready": "true"}
+    cmd = agent_mod.service_cmd(data, extra, "net")
+    assert cmd[cmd.index("--name") + 1] == "dispatch-bld-1-cache"
+    assert cmd[cmd.index("--memory") + 1] == "42M"
+
+
+def test_agent_health_option_validation_and_empty_report():
+    with pytest.raises(ValueError, match="service_health_interval"):
+        agent_mod.Agent("worker-c", "http://srv", "tok", service_health_interval=-1)
+    with pytest.raises(ValueError, match="service_health_failures"):
+        agent_mod.Agent("worker-c", "http://srv", "tok", service_health_failures=0)
+    agent = agent_mod.Agent("worker-c", "http://srv", "tok")
+    agent._report_service_states("bld-1", [])
+
+
+def test_preflight_listing_and_removal_error_branches():
+    def make_agent(command, killer=lambda name: True, remover=lambda name: True):
+        return agent_mod.Agent("worker-c", "http://srv", "tok", command_runner=command,
+                               killer=killer, network_remover=remover)
+
+    def failed_lists(cmd, timeout=None, env=None):
+        if cmd[:2] == ["docker", "ps"]:
+            return command_result(1, stderr="ps boom")
+        return command_result(1, stderr="network boom")
+
+    with pytest.raises(RuntimeError) as excinfo:
+        make_agent(failed_lists)._preflight_cleanup("bld-x")
+    assert "ps boom" in str(excinfo.value) and "network boom" in str(excinfo.value)
+
+    def failed_exceptions(cmd, timeout=None, env=None):
+        raise OSError("docker unavailable")
+
+    with pytest.raises(RuntimeError) as excinfo:
+        make_agent(failed_exceptions)._preflight_cleanup("bld-x")
+    assert "container listing failed" in str(excinfo.value)
+    assert "network listing failed" in str(excinfo.value)
+
+    def names(cmd, timeout=None, env=None):
+        if cmd[:2] == ["docker", "ps"]:
+            return command_result(stdout="c1\nc2\n")
+        return command_result(stdout="n1\nn2\n")
+
+    def killer(name):
+        if name == "c1":
+            raise OSError("kill boom")
+        return False
+
+    def remover(name):
+        if name == "n1":
+            raise OSError("network removal boom")
+        return False
+
+    with pytest.raises(RuntimeError) as excinfo:
+        make_agent(names, killer=killer, remover=remover)._preflight_cleanup("bld-x")
+    message = str(excinfo.value)
+    assert "could not remove container c1" in message
+    assert "could not remove container c2" in message
+    assert "could not remove network n1" in message
+    assert "could not remove network n2" in message
+
+
+def test_service_health_monitor_exception_and_stop_branches():
+    service = service_lease("/tmp/unused")["services"][0]
+    agent = agent_mod.Agent("worker-c", "http://srv", "tok")
+    agent._service_health_monitor(
+        "bld-1", [service], [], threading.Event(), lambda line: None, {},
+        wait=lambda _: (_ for _ in ()).throw(OSError("wait failed")))
+
+    stop = threading.Event()
+    second = dict(service, name="cache")
+
+    def stop_during_probe(cmd, timeout=None, env=None):
+        stop.set()
+        return command_result()
+
+    agent.command_runner = stop_during_probe
+    agent._service_health_monitor("bld-1", [service, second],
+                                  [{"name": "db", "state": "ready"},
+                                   {"name": "cache", "state": "ready"}],
+                                  stop, lambda line: None, {}, wait=lambda _: False)
+
+    lines = []
+    agent.command_runner = lambda cmd, timeout=None, env=None: (_ for _ in ()).throw(
+        OSError("probe down"))
+    agent.killer = lambda name: (_ for _ in ()).throw(OSError("kill failed"))
+    failure = {}
+    waits = iter([False, False])
+    agent._service_health_monitor("bld-1", [service], [], threading.Event(), lines.append,
+                                  failure, wait=lambda _: next(waits))
+    assert failure == {"db": "probe failed"}
+    assert len(lines) == 2 and "could not kill main container" in lines[1]
+    assert "probe down" not in "\n".join(lines)
+
+
+def test_execute_finally_reports_stopped_after_cleanup_failure(tmp_path, monkeypatch):
+    posts = []
+
+    def command(cmd, timeout=None, env=None):
+        return command_result()
+
+    agent = agent_mod.Agent(
+        "worker-c", "http://srv", "tok", cache_root=str(tmp_path / "cache"),
+        workspace_root=str(tmp_path / "ws"), command_runner=command,
+        killer=lambda name: True, network_remover=lambda name: True,
+        runner=lambda cmd, on_line, timeout=None, env=None, cancel_event=None: 0,
+        service_health_wait=lambda _: True)
+    agent.post = lambda path, body, timeout=40: posts.append((path, body)) or {}
+    calls = []
+
+    def cleanup(job_id):
+        calls.append(job_id)
+        if len(calls) == 1:
+            raise RuntimeError("cleanup boom")
+        return True
+
+    monkeypatch.setattr(agent, "_cleanup_services", cleanup)
+    with pytest.raises(RuntimeError, match="cleanup boom"):
+        agent.execute(service_lease(tmp_path / "ws" / "bld-1"))
+    assert len(calls) == 2
+    assert any(path.endswith("/services") and body["services"][0]["state"] == "stopped"
+               for path, body in posts)
+
+
+@pytest.mark.parametrize("backend", ["docker", "native"])
+def test_execute_buffer_flush_preserves_concurrent_lines(tmp_path, monkeypatch, backend):
+    workspace = tmp_path / "ws" / "bld-1"
+    workspace.mkdir(parents=True)
+    captured, sent = {}, []
+
+    def send_log(job_id, chunk, generation=None):
+        sent.append(chunk)
+        if chunk == "initial\n":
+            thread = threading.Thread(target=captured["on_line"], args=("concurrent\n",))
+            thread.start()
+            thread.join()
+
+    def docker_runner(cmd, on_line, timeout=None, env=None, cancel_event=None):
+        captured["on_line"] = on_line
+        on_line("initial\n")
+        return 0
+
+    def native_runner(cmd, cwd, on_line, timeout=None, on_proc=None, env=None,
+                      cancel_event=None):
+        return docker_runner(cmd, on_line, timeout, env, cancel_event)
+
+    kwargs = dict(cache_root=str(tmp_path / "cache"), workspace_root=str(tmp_path / "ws"),
+                  killer=lambda name: True, network_remover=lambda name: True)
+    if backend == "native":
+        agent = agent_mod.Agent("worker-c", "http://srv", "tok", backend="native", **kwargs)
+        monkeypatch.setattr(agent_mod, "_native_runner", native_runner)
+    else:
+        agent = agent_mod.Agent("worker-c", "http://srv", "tok", runner=docker_runner, **kwargs)
+    agent._send_log = send_log
+    agent.post = lambda *args, **kwargs: {}
+    assert agent.execute(lease(str(workspace))) == 0
+    assert sent == ["initial\n", "concurrent\n"]
+
+
+def test_ready_probe_output_never_reaches_posts_or_logs(tmp_path):
+    secret = "ready-probe-secret"
+
+    def command(cmd, timeout=None, env=None):
+        if cmd[:2] == ["docker", "exec"]:
+            return command_result(1, stdout=secret, stderr="stderr-" + secret)
+        return command_result()
+
+    posts = []
+    agent = agent_mod.Agent(
+        "worker-c", "http://srv", "tok", cache_root=str(tmp_path / "cache"),
+        workspace_root=str(tmp_path / "ws"), command_runner=command,
+        killer=lambda name: True, network_remover=lambda name: True,
+        runner=lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("runner ran")),
+        service_ready_timeout=0)
+    agent.service_poll_interval = 0
+    agent.post = lambda path, body, timeout=40: posts.append((path, body)) or {}
+    data = service_lease(tmp_path / "ws" / "bld-1")
+    data["services"][0]["ready"] = ["echo", secret]
+    assert agent.execute(data) == 125
+    serialized = json.dumps(posts)
+    assert secret not in serialized and "stderr-" + secret not in serialized
+    logs = "".join(body.get("chunk", "") for path, body in posts if path.endswith("/log"))
+    assert secret not in logs and "readiness probe failed" in logs

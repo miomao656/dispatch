@@ -1,4 +1,6 @@
+import base64
 import json
+import os
 import threading
 import time
 import urllib.error
@@ -421,11 +423,15 @@ def test_cancel_retry_waits_for_worker_ack(http_call, host, manager):
     assert http_call("DELETE", "/v1/jobs/%s" % job["id"])[0] == 200
     assert manager.store.get_job(job["id"])["cancel_ack"] == 0
     code, body = http_call("POST", "/v1/jobs/%s/retry" % job["id"], {})
-    assert code == 409 and "worker is still stopping" in body["error"]
+    assert code == 409
+    assert body["error"] == "worker is still stopping the cancelled job; retry shortly"
     _, beat = http_call("POST", "/v1/hosts/worker-c/heartbeat",
                         {"running": [job["id"]]}, hdr(host["token"]))
     assert beat["cancel"] == [job["id"]]
     assert manager.store.get_job(job["id"])["cancel_ack"] == 0
+    code, body = http_call("POST", "/v1/jobs/%s/retry" % job["id"], {})
+    assert code == 409
+    assert body["error"] == "worker is still cleaning up the previous job; retry shortly"
     http_call("POST", "/v1/hosts/worker-c/heartbeat", {"running": []}, hdr(host["token"]))
     assert manager.store.get_job(job["id"])["cancel_ack"] == 1
     code, body = http_call("POST", "/v1/jobs/%s/retry" % job["id"], {})
@@ -766,26 +772,39 @@ def test_env_services_validation(http_call):
 
 
 def test_env_services_lease_public_and_retry(http_call, host, manager):
-    service = {"name": "db", "image": "postgres:18", "env": {"MODE": "test"},
+    service = {"name": "db", "image": "postgres:18", "env": {"MODE": "service-secret"},
                "ready": ["pg_isready"]}
     code, job = http_call("POST", "/v1/jobs", dict(
-        SPEC, tree_id="env-services", env={"A": "one"}, services=[service]))
+        SPEC, tree_id="env-services", env={"A": "job-secret"}, services=[service]))
     assert code == 202
     stored = manager.store.get_job(job["id"])
-    assert json.loads(stored["env"]) == {"A": "one"}
+    assert json.loads(stored["env"]) == {"A": "job-secret"}
     assert json.loads(stored["services"])[0]["name"] == "db"
     public = http_call("GET", "/v1/jobs/" + job["id"])[1]
-    assert "env" not in public and "services" not in public
+    assert "env" not in public and public["env_keys"] == ["A"]
+    assert public["services"] == [{
+        "name": "db", "image": "postgres:18", "env_keys": ["MODE"]}]
+    assert ("job-secret" not in json.dumps(public)
+            and "service-secret" not in json.dumps(public))
     http_call("POST", "/v1/jobs/%s/ready" % job["id"], {})
-    beat = http_call("POST", "/v1/hosts/worker-c/heartbeat", {"running": []},
+    beat = http_call("POST", "/v1/hosts/worker-c/heartbeat", {"running": [], "protocol": 2},
                      hdr(host["token"]))[1]
-    assert beat["lease"]["env"] == {"A": "one"}
+    assert beat["lease"]["env"] == {"A": "job-secret"}
     assert beat["lease"]["services"][0]["ready"] == ["pg_isready"]
+    assert beat["lease"]["generation"] == 1
     http_call("POST", "/v1/attempts/%s/finish" % job["id"], {"exit": 0}, hdr(host["token"]))
     http_call("POST", "/v1/jobs/%s/retry" % job["id"], {})
     retried = manager.store.get_job(job["id"])
-    assert json.loads(retried["env"]) == {"A": "one"}
+    assert json.loads(retried["env"]) == {"A": "job-secret"}
     assert json.loads(retried["services"])[0]["name"] == "db"
+    assert retried["generation"] == 2 and retried["services_state"] == "[]"
+    http_call("POST", "/v1/hosts/worker-c/heartbeat", {"running": [], "protocol": 2}, hdr(host["token"]))
+    http_call("POST", "/v1/jobs/%s/ready" % job["id"], {})
+    second = http_call("POST", "/v1/hosts/worker-c/heartbeat", {"running": [], "protocol": 2},
+                       hdr(host["token"]))[1]["lease"]
+    assert second["env"] == {"A": "job-secret"}
+    assert second["services"][0]["name"] == "db"
+    assert second["generation"] == 2
 
 
 def test_manager_cache_key_includes_env_and_services(manager):
@@ -821,3 +840,595 @@ def test_repo_path_and_job_filter_validation(manager, http_call, monkeypatch):
     assert len(manager.jobs(limit=1)) == 1
     monkeypatch.setattr(manager, "jobs", lambda **kwargs: [])
     assert http_call("GET", "/v1/jobs?limit=0")[0] == 400
+
+
+def test_service_placement_backend_heartbeat_and_early_rejection(http_call, manager):
+    service = {"name": "db", "image": "postgres:18", "ready": "pg_isready"}
+    code, native = http_call("POST", "/v1/hosts", {"name": "native", "labels": ["linux"]})
+    assert code == 201 and native["backend"] == "docker"
+    code, _ = http_call("POST", "/v1/hosts/native/heartbeat",
+                        {"running": [], "backend": "native"}, hdr(native["token"]))
+    assert code == 200
+    assert manager.store.get_host("native")["backend"] == "native"
+    assert manager.public_host(manager.store.get_host("native"))["backend"] == "native"
+    assert http_call("POST", "/v1/hosts/native/heartbeat",
+                     {"running": [], "backend": "bogus"}, hdr(native["token"]))[0] == 400
+
+    code, queued = http_call("POST", "/v1/jobs", dict(
+        SPEC, tree_id="service-native", services=[service]))
+    assert code == 202 and queued["state"] == "queued"
+    code, error = http_call("POST", "/v1/jobs", dict(
+        SPEC, tree_id="service-local", where="local", services=[service]))
+    assert code == 400 and error["error"] == "services require a Docker worker"
+    http_call("POST", "/v1/hosts/native/heartbeat",
+              {"running": [], "backend": "native"}, hdr(native["token"]))
+    assert manager.store.get_job(queued["id"])["state"] == "queued"
+
+    code, docker = http_call("POST", "/v1/hosts", {"name": "docker", "labels": ["linux"]})
+    assert code == 201
+    http_call("POST", "/v1/hosts/docker/heartbeat",
+              {"running": [], "backend": "docker"}, hdr(docker["token"]))
+    assert manager.store.get_job(queued["id"])["state"] == "pending_sync"
+    http_call("POST", "/v1/jobs/%s/ready" % queued["id"], {})
+    lease = http_call("POST", "/v1/hosts/docker/heartbeat", {"running": []},
+                      hdr(docker["token"]))[1]["lease"]
+    assert lease["services"][0]["name"] == "db" and lease["generation"] == 1
+
+
+def test_service_memory_budget_validation(http_call):
+    service = {"name": "db", "image": "postgres:18", "ready": "pg_isready"}
+    code, error = http_call("POST", "/v1/jobs", dict(
+        SPEC, tree_id="memory-small", services=[service], memory_mb=15))
+    assert code == 400 and "8 MiB per container" in error["error"]
+    code, _ = http_call("POST", "/v1/jobs", dict(
+        SPEC, tree_id="memory-valid", services=[service], memory_mb=16))
+    assert code == 202
+    code, local = http_call("POST", "/v1/jobs", dict(
+        SPEC, tree_id="memory-no-services", where="local", memory_mb=1))
+    assert code == 202 and local["state"] == "local"
+
+
+def test_service_state_route_public_redaction_and_metrics(http_call, host, manager):
+    service = {"name": "db", "image": "postgres:18", "env": {"MODE": "service-secret"},
+               "ready": ["pg_isready"]}
+    job = running_job(http_call, host, dict(
+        SPEC, tree_id="service-states", env={"A": "job-secret"}, services=[service]))
+    path = "/v1/attempts/%s/services" % job["id"]
+    report = {"services": [{"name": "db", "state": "ready"}]}
+    assert manager.record_service_state(job["id"], [], "worker-c")[1] == 400
+    assert http_call("POST", path, report)[0] == 401
+    assert http_call("POST", path, report, hdr("wrong"))[0] == 401
+    _, other = http_call("POST", "/v1/hosts", {"name": "other"})
+    assert http_call("POST", path, report, hdr(other["token"]))[0] == 404
+    invalid = (
+        [], {"services": {}}, {"services": [1]},
+        {"services": [{"name": "Bad", "state": "ready"}]},
+        {"services": [{"name": "db", "state": "bogus"}]},
+        {"services": [{"name": "db", "state": []}]},
+        {"services": [{"name": "db", "state": {}}]},
+        {"services": [{"name": "db", "state": "ready", "detail": 1}]},
+        {"services": [{"name": "db", "state": "ready", "detail": "x" * 1001}]},
+        {"services": [{"name": "db", "state": "ready", "extra": 1}]},
+        {"services": [{"name": "db", "state": "ready"}] * 9},
+    )
+    for body in invalid:
+        assert http_call("POST", path, body, hdr(host["token"]))[0] == 400, body
+    expected_states = {"starting": "starting", "ready": "ready", "unhealthy": "unhealthy",
+                       "stopped": "unhealthy", "failed": "failed"}
+    for state in ("starting", "ready", "unhealthy", "stopped", "failed"):
+        code, _ = http_call("POST", path, {"services": [
+            {"name": "db", "state": state, "detail": "probe detail"}]}, hdr(host["token"]))
+        assert code == 200
+        stored = manager.store.get_job(job["id"])
+        assert json.loads(stored["services_state"])[0]["state"] == expected_states[state]
+    public = http_call("GET", "/v1/jobs/" + job["id"])[1]
+    assert public["env_keys"] == ["A"]
+    assert public["services"][0]["env_keys"] == ["MODE"]
+    assert public["service_status"][0]["state"] == "failed"
+    assert "job-secret" not in json.dumps(public)
+    assert "service-secret" not in json.dumps(public)
+    metrics = http_call("GET", "/v1/metrics")[1]
+    assert "# TYPE dispatch_jobs_with_services gauge" in metrics
+    assert "dispatch_jobs_with_services 1" in metrics
+    http_call("POST", "/v1/attempts/%s/finish" % job["id"], {"exit": 0}, hdr(host["token"]))
+    code, ignored = http_call("POST", path, report, hdr(host["token"]))
+    assert code == 200 and ignored["ignored"] == "done"
+    assert json.loads(manager.store.get_job(job["id"])["services_state"])[0]["state"] == "failed"
+
+
+def test_reaper_service_job_waits_for_docker_and_increments_generation(manager):
+    manager.store.add_host("worker-c", ["linux"], 1, "t1", 1000, "/ws")
+    manager.store.add_host("worker-a", ["linux"], 1, "t2", 1000, "/ws", backend="native")
+    manager.store.touch_host("worker-c", 1000)
+    manager.store.touch_host("worker-a", 1000)
+    service = {"name": "db", "image": "postgres:18", "ready": "pg_isready"}
+    manager.store.create_job({
+        "id": "bld-service-retry", "repo": "r", "cmd": '["x"]', "image": "i",
+        "needs": '["linux"]', "requested": "auto", "tree_id": "t", "caches": "[]",
+        "services": json.dumps([service]), "state": "running", "host": "worker-c",
+        "workspace": "/ws/bld-service-retry", "timeout_s": 60, "created": 1,
+        "updated": 1, "lease_until": 1, "attempts": 0})
+    changed = manager.reap(now=100)
+    assert changed[0]["state"] == "queued" and changed[0]["host"] is None
+    assert changed[0]["generation"] == 2 and changed[0]["services_state"] == "[]"
+    manager.store.add_host("worker-d", ["linux"], 1, "t3", 1000, "/ws")
+    manager.store.touch_host("worker-d", time.time())
+    manager.heartbeat({"running": [], "protocol": 2}, "worker-d")
+    assert manager.store.get_job("bld-service-retry")["state"] == "pending_sync"
+
+
+def test_public_metadata_handles_legacy_invalid_values(manager):
+    def create(job_id, **over):
+        base = {"id": job_id, "repo": "r", "cmd": "[]", "image": "i",
+                "state": "queued", "created": 1, "updated": 1}
+        base.update(over)
+        return manager.store.create_job(base)
+
+    first = create("legacy-invalid", env="not-json", services="{}", services_state="bad")
+    second = create("legacy-shapes", env="[]",
+                    services='[1, {"name": "db", "env": ["secret"]}]')
+    first_public = manager.public(first)
+    assert first_public["env_keys"] == [] and first_public["services"] == []
+    assert first_public["service_status"] == []
+    second_public = manager.public(second)
+    assert second_public["env_keys"] == []
+    assert second_public["services"] == [{
+        "name": "db", "image": None, "env_keys": []}]
+
+
+def test_ready_service_job_is_not_leased_by_native_host(manager):
+    host = manager.store.add_host("native-ready", ["linux"], 1, "token",
+                                  backend="native")
+    manager.store.touch_host("native-ready", time.time())
+    service = {"name": "db", "image": "postgres:18", "ready": "pg_isready"}
+    manager.store.create_job({
+        "id": "native-service-ready", "repo": "r", "cmd": '["x"]', "image": "i",
+        "needs": '["linux"]', "services": json.dumps([service]), "state": "ready",
+        "host": "native-ready", "created": 1, "updated": 1})
+    assert manager._lease(manager.store.get_host("native-ready"), time.time()) is None
+    assert manager.store.get_job("native-service-ready")["state"] == "ready"
+
+
+def test_manager_cache_key_includes_caches_cpus_and_memory(manager):
+    now = time.time()
+    caches = [{"path": "target", "key": "rust"}]
+
+    def done(job_id, **over):
+        base = {"id": job_id, "repo": SPEC["repo"], "cmd": json.dumps(SPEC["cmd"]),
+                "image": SPEC["image"], "needs": json.dumps(sorted(SPEC["needs"])),
+                "tree_id": SPEC["tree_id"], "caches": "[]", "state": "done",
+                "exit_code": 0, "duration": 1.0, "created": now, "updated": now}
+        base.update(over)
+        manager.store.create_job(base)
+
+    done("cache-base")
+    hit, _, _ = manager.submit(SPEC)
+    assert hit["cache_hit"] == 1
+    miss, _, _ = manager.submit(dict(SPEC, caches=caches))
+    assert miss["cache_hit"] == 0
+    done("cache-resources", caches=json.dumps(caches, sort_keys=True),
+         cpus=2.0, memory_mb=512)
+    hit, _, _ = manager.submit(dict(SPEC, caches=caches, cpus=2, memory_mb=512))
+    assert hit["cache_hit"] == 1
+    for over in ({"cpus": 1, "memory_mb": 512}, {"cpus": 2, "memory_mb": 256}):
+        miss, _, _ = manager.submit(dict(SPEC, caches=caches, **over))
+        assert miss["cache_hit"] == 0
+
+
+def test_attempt_generation_rejects_stale_updates(manager):
+    manager.store.add_host("worker-c", ["linux"], 1, "token")
+    manager.store.create_job({
+        "id": "bld-stale", "repo": "r", "cmd": '["x"]', "image": "i",
+        "state": "running", "host": "worker-c", "generation": 2,
+        "logs": "new-attempt", "created": 1, "updated": 1})
+    calls = [
+        lambda: manager.append_log("bld-stale", "old", "worker-c", generation=1),
+        lambda: manager.finish("bld-stale", {"exit": 0}, "worker-c", generation=1),
+        lambda: manager.record_service_state(
+            "bld-stale", {"services": []}, "worker-c", generation=1),
+        lambda: manager.store_artifact("bld-stale", b"data", "worker-c", generation=1),
+        lambda: manager.append_log("bld-stale", "missing", "worker-c"),
+    ]
+    for call in calls:
+        _, code, error = call()
+        assert code == 409 and "generation" in error["error"]
+    stored = manager.store.get_job("bld-stale")
+    assert stored["state"] == "running" and stored["logs"] == "new-attempt"
+    assert stored["artifacts"] == "[]" and stored["services_state"] == "[]"
+    _, code, _ = manager.finish("bld-stale", {"exit": 0}, "worker-c", generation=2)
+    assert code == 200 and manager.store.get_job("bld-stale")["state"] == "done"
+    assert manager.finish("bld-stale", {"exit": 1}, "worker-c", generation=1)[1] == 409
+
+
+def test_public_sidecar_redacts_probe_and_ready_secrets(http_call, host, manager):
+    service = {"name": "db", "image": "postgres:18",
+               "env": {"PASSWORD": "ready-secret"}, "ready": ["echo", "ready-secret"]}
+    job = running_job(http_call, host, dict(
+        SPEC, tree_id="sidecar-redaction", env={"A": "job-secret"}, services=[service]))
+    path = "/v1/attempts/%s/services" % job["id"]
+    code, _ = http_call("POST", path, {"generation": 1, "services": [
+        {"name": "db", "state": "unhealthy", "detail": "probe-output-job-secret"}]},
+        hdr(host["token"]))
+    assert code == 200
+    public = http_call("GET", "/v1/jobs/" + job["id"])[1]
+    serialized = json.dumps(public)
+    assert "job-secret" not in serialized and "ready-secret" not in serialized
+    assert "probe-output-job-secret" not in serialized
+    assert "ready" not in public["services"][0]
+    assert public["service_status"] == [{"name": "db", "state": "unhealthy"}]
+    assert "detail" not in public["service_status"][0]
+
+
+def test_attempt_generation_validation_rejects_bad_types(manager):
+    manager.store.add_host("worker-c", ["linux"], 1, "token")
+    manager.store.create_job({
+        "id": "bld-gen-types", "repo": "r", "cmd": '["x"]', "image": "i",
+        "state": "running", "host": "worker-c", "created": 1, "updated": 1})
+    for bad in (True, "abc", 1.5, [1], {}, float("inf"), float("nan"), 0,
+                10**100, 1e308):
+        _, code, error = manager.finish("bld-gen-types", {"exit": 0}, "worker-c",
+                                        generation=bad)
+        assert code == 400 and error["error"] == "generation must be an integer"
+    stored = manager.store.get_job("bld-gen-types")
+    assert stored["state"] == "running"
+
+
+def test_attempt_cas_conflicts_return_409(manager, tmp_path, monkeypatch):
+    manager.cfg["artifact_root"] = str(tmp_path / "artifacts")
+    manager.store.add_host("worker-c", ["linux"], 1, "token")
+    manager.store.create_job({
+        "id": "bld-cas", "repo": "r", "cmd": '["x"]', "image": "i",
+        "state": "running", "host": "worker-c", "created": 1, "updated": 1})
+    monkeypatch.setattr(manager.store, "update_job_cas", lambda *a, **k: None)
+    assert manager.append_log("bld-cas", "x", "worker-c")[1:] == (
+        409, {"error": "attempt state or generation changed"})
+    assert manager.record_service_state("bld-cas", {"services": []}, "worker-c")[1:] == (
+        409, {"error": "attempt state or generation changed"})
+    assert manager.finish("bld-cas", {"exit": 0}, "worker-c")[1:] == (
+        409, {"error": "attempt state or generation changed"})
+    assert manager.store_artifact("bld-cas", b"abc", "worker-c")[1:] == (
+        409, {"error": "attempt state or generation changed"})
+
+
+def test_remove_artifact_valid_invalid_and_oserror(manager, tmp_path, monkeypatch):
+    manager.cfg["artifact_root"] = str(tmp_path / "artifacts")
+    assert manager._remove_artifact("../bad") is False
+    assert manager._remove_artifact("missing") is True
+    path = manager._artifact_path("present")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as handle:
+        handle.write(b"x")
+    assert manager._remove_artifact("present") is True
+    assert not os.path.exists(path)
+
+    def denied(path):
+        raise OSError("denied")
+
+    monkeypatch.setattr(os, "remove", denied)
+    assert manager._remove_artifact("present") is False
+
+
+def test_public_skips_non_dict_and_unsafe_service_state_entries(manager):
+    job = manager.store.create_job({
+        "id": "bld-svc-state", "repo": "r", "cmd": "[]", "image": "i",
+        "state": "done", "created": 1, "updated": 1,
+        "services_state": json.dumps([
+            1, {"name": "db", "state": "ready", "detail": "secret"},
+            {"name": "db", "state": "bogus"}, {"state": "ready"},
+            {"name": "db", "state": []}, {"name": "db", "state": {}}])})
+    public = manager.public(job)
+    assert public["service_status"] == [{"name": "db", "state": "ready"}]
+
+
+def test_legacy_protocol_waits_for_retry_and_public_host_exposes_protocol(manager):
+    manager.store.add_host("legacy", ["linux"], 1, "legacy-token", 1000, "/ws")
+    manager.store.touch_host("legacy", time.time())
+
+    def make(job_id, host_name, generation, created):
+        return manager.store.create_job({
+            "id": job_id, "repo": job_id, "cmd": '["x"]', "image": "i",
+            "state": "ready", "host": host_name, "generation": generation,
+            "created": created, "updated": created,
+        })
+
+    make("bld-gen1", "legacy", 1, 1)
+    make("bld-gen2", "legacy", 2, 2)
+    payload, code, _ = manager.heartbeat({"running": []}, "legacy")
+    assert code == 200 and payload["lease"]["job"] == "bld-gen1"
+    assert manager.store.get_job("bld-gen2")["state"] == "ready"
+    assert manager.finish("bld-gen1", {"exit": 0}, "legacy")[1] == 200
+    payload, code, _ = manager.heartbeat({"running": []}, "legacy")
+    assert code == 200 and payload["lease"] is None
+    assert manager.store.get_job("bld-gen2")["state"] == "ready"
+    for bad in (True, "2", 1.5, 0, None):
+        assert manager.heartbeat({"running": [], "protocol": bad}, "legacy")[1] == 400
+    assert manager.public_host(manager.store.get_host("legacy"))["protocol"] == 1
+
+    manager.store.add_host("modern", ["linux"], 1, "modern-token", 1000, "/ws")
+    manager.store.touch_host("modern", time.time(), protocol=2)
+    make("bld-modern-gen2", "modern", 2, 3)
+    lease = manager._lease(manager.store.get_host("modern"), time.time())
+    assert lease["job"] == "bld-modern-gen2" and lease["generation"] == 2
+    assert manager.public_host(manager.store.get_host("modern"))["protocol"] == 2
+
+
+def test_retry_and_lease_wait_for_reported_worker_cleanup(manager):
+    manager.store.add_host("worker-c", ["linux"], 1, "token", 1000, "/ws")
+    manager.store.create_job({
+        "id": "bld-cleanup", "repo": "r", "cmd": '["x"]', "image": "i",
+        "state": "done", "host": "worker-c", "created": 1, "updated": 1,
+    })
+    manager.heartbeat({"running": ["bld-cleanup"], "protocol": 2}, "worker-c")
+    _, code, error = manager.retry("bld-cleanup")
+    assert code == 409
+    assert error["error"] == "worker is still cleaning up the previous job; retry shortly"
+    manager.heartbeat({"running": [], "protocol": 2}, "worker-c")
+    assert manager.retry("bld-cleanup")[1] == 200
+
+    manager.heartbeat({"running": ["bld-cleanup"], "protocol": 2}, "worker-c")
+    assert manager.store.get_job("bld-cleanup")["state"] == "queued"
+    manager.heartbeat({"running": [], "protocol": 2}, "worker-c")
+    assert manager.store.get_job("bld-cleanup")["state"] == "pending_sync"
+    assert manager.ready("bld-cleanup", {})[1] == 200
+    payload, code, _ = manager.heartbeat(
+        {"running": ["bld-cleanup"], "protocol": 2}, "worker-c")
+    assert code == 200 and payload["lease"] is None
+    assert manager.store.get_job("bld-cleanup")["state"] == "ready"
+    payload, code, _ = manager.heartbeat({"running": [], "protocol": 2}, "worker-c")
+    assert code == 200 and payload["lease"]["generation"] == 2
+
+
+def test_local_attempt_generation_is_enforced(manager, tmp_path, monkeypatch):
+    manager.cfg["artifact_root"] = str(tmp_path / "artifacts")
+
+    def make(job_id, generation):
+        return manager.store.create_job({
+            "id": job_id, "repo": "r", "cmd": '["x"]', "image": "i",
+            "state": "local", "generation": generation, "logs": "keep",
+            "created": 1, "updated": 1,
+        })
+
+    stale = make("bld-local-stale", 2)
+    assert manager.local_result(stale["id"], {"exit": 0, "generation": 1})[1] == 409
+    assert manager.local_result(stale["id"], {"exit": 0})[1] == 409
+    original_cas = manager.store.update_job_cas
+    monkeypatch.setattr(manager.store, "update_job_cas", lambda *args: None)
+    assert manager.local_result(stale["id"], {"exit": 0, "generation": 2})[1] == 409
+    monkeypatch.setattr(manager.store, "update_job_cas", original_cas)
+    payload, code, _ = manager.local_result(
+        stale["id"], {"exit": 0, "generation": 2, "logs": "new"})
+    assert code == 200 and payload["state"] == "done" and payload["logs"] == "keepnew"
+    assert manager.public(stale)["generation"] == 2
+
+    legacy = make("bld-local-legacy", 1)
+    assert manager.local_result(legacy["id"], {"exit": 0})[1] == 200
+
+    artifact_job = make("bld-local-artifact-gen", 2)
+    path = manager._artifact_path(artifact_job["id"])
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as handle:
+        handle.write(b"old-live")
+    monkeypatch.setattr(manager.store, "update_job_cas", lambda *args: None)
+    assert manager.store_local_artifact(
+        artifact_job["id"], b"new", generation=2)[1] == 409
+    with open(path, "rb") as handle:
+        assert handle.read() == b"old-live"
+    assert not os.path.exists(path + ".tmp")
+    monkeypatch.setattr(manager.store, "update_job_cas", original_cas)
+    assert manager.store_local_artifact(
+        artifact_job["id"], b"stale", generation=1)[1] == 409
+    assert manager.store_local_artifact(
+        artifact_job["id"], b"new", generation=2)[1] == 200
+    with open(path, "rb") as handle:
+        assert handle.read() == b"new"
+
+
+def test_local_artifact_route_accepts_generation(http_call, manager, tmp_path):
+    manager.cfg["artifact_root"] = str(tmp_path / "artifacts")
+    manager.store.create_job({
+        "id": "bld-local-route", "repo": "r", "cmd": '["x"]', "image": "i",
+        "state": "local", "generation": 2, "created": 1, "updated": 1,
+    })
+    body = {"data": base64.b64encode(b"route").decode("ascii"), "generation": 2}
+    assert http_call("POST", "/v1/jobs/bld-local-route/local-artifact", body)[0] == 200
+    body["generation"] = 1
+    assert http_call("POST", "/v1/jobs/bld-local-route/local-artifact", body)[0] == 409
+
+
+def test_artifact_staging_preserves_live_file_on_cas_and_replace_errors(
+        manager, tmp_path, monkeypatch):
+    manager.cfg["artifact_root"] = str(tmp_path / "artifacts")
+    manager.store.add_host("worker-c", ["linux"], 1, "token", 1000, "/ws")
+    manager.store.create_job({
+        "id": "bld-artifact-race", "repo": "r", "cmd": '["x"]', "image": "i",
+        "state": "running", "host": "worker-c", "created": 1, "updated": 1,
+    })
+    path = manager._artifact_path("bld-artifact-race")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as handle:
+        handle.write(b"old-live")
+    original_cas = manager.store.update_job_cas
+    monkeypatch.setattr(manager.store, "update_job_cas", lambda *args: None)
+    assert manager.store_artifact("bld-artifact-race", b"new", "worker-c")[1] == 409
+    with open(path, "rb") as handle:
+        assert handle.read() == b"old-live"
+    assert not os.path.exists(path + ".tmp")
+    monkeypatch.setattr(manager.store, "update_job_cas", original_cas)
+
+    manager.store.create_job({
+        "id": "bld-artifact-local", "repo": "r", "cmd": '["x"]', "image": "i",
+        "state": "local", "created": 1, "updated": 1,
+    })
+    assert manager._store_artifact_data("bld-artifact-local", b"direct")[1] == 200
+    with open(manager._artifact_path("bld-artifact-local"), "rb") as handle:
+        assert handle.read() == b"direct"
+
+    def fail_replace(source, destination):
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    with pytest.raises(OSError, match="replace failed"):
+        manager.store_artifact("bld-artifact-race", b"replacement", "worker-c")
+    with open(path, "rb") as handle:
+        assert handle.read() == b"old-live"
+    assert not os.path.exists(path + ".tmp")
+
+
+def test_retention_rechecks_row_before_removing_artifact(manager, tmp_path, monkeypatch):
+    manager.cfg["job_ttl"] = 10
+    manager.cfg["artifact_root"] = str(tmp_path / "artifacts")
+    manager.store.create_job({
+        "id": "bld-retention-race", "repo": "r", "cmd": '["x"]', "image": "i",
+        "state": "done", "generation": 1, "created": 1, "updated": 1,
+        "artifacts": '[{"size": 3}]',
+    })
+    path = manager._artifact_path("bld-retention-race")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as handle:
+        handle.write(b"new-attempt")
+    original_list = manager.store.list_jobs
+    calls = []
+
+    def racing_list():
+        calls.append(1)
+        if len(calls) == 2:
+            manager.store.update_job("bld-retention-race", state="running", generation=2)
+        return original_list()
+
+    monkeypatch.setattr(manager.store, "list_jobs", racing_list)
+    manager.reap(now=100)
+    with open(path, "rb") as handle:
+        assert handle.read() == b"new-attempt"
+    stored = manager.store.get_job("bld-retention-race")
+    assert stored["state"] == "running" and stored["generation"] == 2
+
+
+def test_attempt_lock_preserves_concurrent_log_and_finish(manager, monkeypatch):
+    manager.store.add_host("worker-c", ["linux"], 1, "token", 1000, "/ws")
+    manager.store.create_job({
+        "id": "bld-log-race", "repo": "r", "cmd": '["x"]', "image": "i",
+        "state": "running", "host": "worker-c", "logs": "", "created": 1, "updated": 1,
+    })
+    original_cas = manager.store.update_job_cas
+    lock_checks, results = [], []
+    cas_entered, finish_attempted = threading.Event(), threading.Event()
+
+    def checking_cas(job_id, expected, fields, now):
+        lock_checks.append(manager._attempt_lock._is_owned())
+        if fields.get("logs") == "chunk":
+            cas_entered.set()
+            assert finish_attempted.wait(1)
+        return original_cas(job_id, expected, fields, now)
+
+    monkeypatch.setattr(manager.store, "update_job_cas", checking_cas)
+
+    def append():
+        _, code, error = manager.append_log("bld-log-race", "chunk", "worker-c")
+        results.append((code, error))
+
+    def finish():
+        finish_attempted.set()
+        _, code, error = manager.finish(
+            "bld-log-race", {"exit": 0, "logs": "finish"}, "worker-c")
+        results.append((code, error))
+
+    first = threading.Thread(target=append)
+    second = threading.Thread(target=finish)
+    first.start()
+    assert cas_entered.wait(1)
+    second.start()
+    first.join(2)
+    second.join(2)
+    assert not first.is_alive() and not second.is_alive()
+    assert len(results) == 2 and all(code == 200 for code, _ in results)
+    assert len(lock_checks) == 2 and all(lock_checks)
+    stored = manager.store.get_job("bld-log-race")
+    assert stored["state"] == "done" and stored["logs"] == "chunkfinish"
+
+
+def test_service_state_merge_preserves_terminal_failures(manager):
+    manager.store.add_host("worker-c", ["linux"], 1, "token", 1000, "/ws")
+    manager.store.create_job({
+        "id": "bld-service-merge", "repo": "r", "cmd": '["x"]', "image": "i",
+        "state": "running", "host": "worker-c", "services_state": "{}",
+        "created": 1, "updated": 1,
+    })
+
+    def report(state, name="db"):
+        return manager.record_service_state(
+            "bld-service-merge", {"services": [{"name": name, "state": state}]},
+            "worker-c")[1]
+
+    assert report("unhealthy") == 200
+    for state in ("stopped", "ready", "starting"):
+        assert report(state) == 200
+        stored = manager.store.get_job("bld-service-merge")
+        assert json.loads(stored["services_state"])[0]["state"] == "unhealthy"
+    assert report("failed") == 200
+    assert report("ready") == 200
+    assert report("starting", name="cache") == 200
+    states = {entry["name"]: entry["state"] for entry in json.loads(
+        manager.store.get_job("bld-service-merge")["services_state"])}
+    assert states == {"db": "failed", "cache": "starting"}
+
+    manager.store.create_job({
+        "id": "bld-service-legacy-shape", "repo": "r", "cmd": '["x"]', "image": "i",
+        "state": "running", "host": "worker-c",
+        "services_state": '[1, {"name": "db", "state": "ready"}]',
+        "created": 1, "updated": 1,
+    })
+    assert manager.record_service_state(
+        "bld-service-legacy-shape", {"services": [{"name": "db", "state": "stopped"}]},
+        "worker-c")[1] == 200
+    stored = manager.store.get_job("bld-service-legacy-shape")
+    assert json.loads(stored["services_state"])[0] == 1
+    assert manager.public(stored)["service_status"] == [{"name": "db", "state": "stopped"}]
+
+
+def test_malformed_host_running_metadata_is_ignored_for_legacy_rows(manager):
+    manager.store.add_host("worker-c", ["linux"], 1, "token", 1000, "/ws")
+    manager.store.touch_host("worker-c", time.time())
+    manager.store.create_job({
+        "id": "bld-legacy-running", "repo": "r", "cmd": '["x"]', "image": "i",
+        "state": "done", "host": "worker-c", "created": 1, "updated": 1,
+    })
+    manager.store._write("UPDATE hosts SET running=? WHERE name=?",
+                         ("{}", "worker-c"))
+    assert manager.retry("bld-legacy-running")[1] == 200
+
+
+def test_lease_handles_row_deleted_after_claim(manager, monkeypatch):
+    manager.store.add_host("worker-c", ["linux"], 1, "token", 1000, "/ws")
+    manager.store.create_job({
+        "id": "bld-vanished", "repo": "r", "cmd": '["x"]', "image": "i",
+        "state": "ready", "host": "worker-c", "created": 1, "updated": 1,
+    })
+    monkeypatch.setattr(manager.store, "claim_ready", lambda *args: True)
+    original_get = manager.store.get_job
+
+    def get_job(job_id):
+        return None if job_id == "bld-vanished" else original_get(job_id)
+
+    monkeypatch.setattr(manager.store, "get_job", get_job)
+    assert manager._lease(manager.store.get_host("worker-c"), time.time()) is None
+
+
+def test_artifact_attempt_identity_recheck_and_lease_skip(manager, monkeypatch):
+    job = {"id": "bld-identity", "state": "running", "generation": 2}
+    original_get = manager.store.get_job
+    monkeypatch.setattr(manager.store, "get_job", lambda job_id: None)
+    assert manager._remove_artifact_for_attempt(job) is None
+    monkeypatch.setattr(manager.store, "get_job",
+                        lambda job_id: dict(job, generation=3))
+    assert manager._remove_artifact_for_attempt(job) is None
+    monkeypatch.setattr(manager.store, "get_job", original_get)
+
+    manager.store.add_host("worker-c", ["linux"], 1, "token", 1000, "/ws")
+    manager.store.touch_host("worker-c", time.time(), protocol=2)
+    manager.store.create_job({
+        "id": "bld-lease-identity", "repo": "r", "cmd": '["x"]', "image": "i",
+        "state": "ready", "host": "worker-c", "generation": 2,
+        "created": 1, "updated": 1,
+    })
+    monkeypatch.setattr(manager, "_remove_artifact_for_attempt", lambda job: None)
+    assert manager._lease(manager.store.get_host("worker-c"), time.time()) is None

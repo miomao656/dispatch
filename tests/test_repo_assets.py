@@ -47,3 +47,32 @@ def test_bootstrap_wraps_the_cli_with_the_client_env():
     assert 'cat > "$HOME/.local/bin/dispatch" <<CLI' in text
     assert 'exec "$VENV_BIN/dispatch" "\\$@"' in text
     assert 'ln -sf "$VENV_BIN/dispatch"' not in text
+
+
+def test_version_230_and_followup_docs():
+    import ast
+    import re
+
+    from dispatch import __version__
+
+    assert __version__ == "2.3.0"
+    assert 'version = "2.3.0"' in (ROOT / "pyproject.toml").read_text()
+    readme = (ROOT / "README.md").read_text()
+    use_cases = (ROOT / "USE-CASES.md").read_text()
+    changelog = (ROOT / "CHANGELOG.md").read_text()
+    assert "84 use cases" in readme and "## [2.3.0]" in changelog
+    for needle in ("service_health_interval", "preflight", "ack_cancel", "--service",
+                   "dispatch_jobs_with_services", "memory_mb", "generation"):
+        assert needle in readme, needle
+    assert "second retry lease" in use_cases
+    assert "image-default users/capabilities" in use_cases
+    section = use_cases.split("## 7. dispatch 2.3.0 follow-up contracts", 1)[1]
+    section = section.split("## 8.", 1)[0]
+    named = re.findall(r"`(test_[A-Za-z0-9_]+)`", section)
+    assert named
+    names = set()
+    for path in (ROOT / "tests").glob("test_*.py"):
+        tree = ast.parse(path.read_text())
+        names.update(node.name for node in ast.walk(tree)
+                     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)))
+    assert not [name for name in named if name not in names]

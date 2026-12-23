@@ -55,11 +55,28 @@ def _cli_env(entries):
     return profile.clean_env(values)
 
 
+def _cli_services(entries):
+    values = []
+    for entry in entries or []:
+        try:
+            value = json.loads(entry)
+        except (TypeError, ValueError):
+            raise ValueError("--service must be a JSON object") from None
+        if not isinstance(value, dict):
+            raise ValueError("--service must be a JSON object")
+        values.append(value)
+    try:
+        return profile.clean_services(values)
+    except profile.ProfileError as exc:
+        raise ValueError("invalid --service: %s" % exc) from None
+
+
 def cmd_run(args, client, run_job_fn=None, local_runner=None):
     """Submit through the shared runner, printing the same lines as before."""
     needs = [n for n in (args.needs or "").split(",") if n]
     caches = [dict(zip(("path", "key"), c.split("=", 1))) for c in args.cache]
     env = _cli_env(getattr(args, "env", []))
+    services = _cli_services(getattr(args, "service", []))
     fn = run_job_fn or _runner_call
     spec = fn(
         client,
@@ -76,6 +93,7 @@ def cmd_run(args, client, run_job_fn=None, local_runner=None):
         cpus=args.cpus,
         memory_mb=args.memory_mb,
         env=env,
+        services=services,
         sync=sync_tree,
         wait=_wait,
         local_runner=local_runner,
@@ -152,6 +170,8 @@ def main(argv=None, client=None):
     run.add_argument("--memory-mb", type=int, help="container memory limit in MiB")
     run.add_argument("--env", action="append", default=[], metavar="KEY=VALUE",
                      help="job environment variable; repeatable")
+    run.add_argument("--service", action="append", default=[], metavar="JSON",
+                     help="Docker sidecar as a JSON object; repeatable")
     run.add_argument("cmd", nargs=argparse.REMAINDER)
 
     for name in ("status", "logs", "cancel", "retry", "ack-cancel", "drain", "undrain",

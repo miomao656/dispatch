@@ -43,13 +43,17 @@ flowchart TD
 
 The short rules:
 
-- `where=auto` always has a home: a compatible live worker, otherwise local execution.
+- `where=auto` always has a home for jobs without sidecars: a compatible live worker, otherwise local
+  execution. Jobs with `services` require Docker and queue when no eligible Docker worker is available;
+  they never use native or local fallback, and `where=local` is rejected at submission.
 - `where=remote` waits in the queue instead of falling back to local.
 - `--host NAME` **prefers** a worker: a live but busy/draining pinned worker keeps the job queued; a
   stale/offline pin falls through to another live worker (or local for auto jobs).
 - One repository runs at most once on a given worker at a time; caches are not concurrency-safe.
 - A worker must be `ready` **and** heartbeating recently to receive work. An old heartbeat is shown as
   `stale` in the dashboard and CLI; it is skipped by placement.
+- Protocol-1/legacy workers can take generation-1 jobs only. Retries wait for a protocol-2 worker, and a
+  fresh worker still reporting the same job id in `running` cannot be assigned or leased that job again.
 
 ## Job lifecycle
 
@@ -116,6 +120,11 @@ sequenceDiagram
 - **Orphaned local jobs:** if a client crashes or never posts `local-result`, the hub reaper eventually marks
   the `local` job `failed` with `stale: local runner result missing`. The grace period is
   `2 × timeout_s + stale_after` (one timeout budget to wait for a local slot, one to run, plus stale grace).
+- **Attempt identity:** local results and artifacts, like remote attempt requests, carry `generation`.
+  Stale writers receive 409 and cannot overwrite a newer attempt; generation-1 legacy messages may omit it.
+- **Artifacts and probes:** artifact files are staged and published only after the attempt CAS succeeds;
+  retention rechecks the row before deletion. Probe output and exception text are not public log or
+  service-status details.
 - **Cancelling local work:** a `local` job is owned by the requester, so the hub rejects cancel with a clear
   message rather than pretending it stopped. Use `--where remote` when you need hub-managed cancellation.
 - **Progress bars mean lifecycle, not build progress.** They show where a job is in the dispatch pipeline, not

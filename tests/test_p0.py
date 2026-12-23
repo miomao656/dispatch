@@ -84,7 +84,8 @@ def test_submit_validation_and_idempotency(http_call, host, manager):
     http_call("POST", "/v1/hosts/worker-c/heartbeat", {"running": []}, hdr(host["token"]))
     http_call("POST", "/v1/attempts/%s/finish" % job["id"],
               {"exit": 0, "duration": 1.0}, hdr(host["token"]))
-    code, cached = http_call("POST", "/v1/jobs", dict(SPEC, idempotency_key="cached"))
+    code, cached = http_call("POST", "/v1/jobs", dict(
+        SPEC, idempotency_key="cached", cpus=1.5, memory_mb=512))
     assert code == 202 and cached["cache_hit"] is True
     assert cached["timings"]["finished_at"] is not None
 
@@ -258,7 +259,7 @@ def test_inflight_worker_failover(manager):
     manager.store.add_host("worker-c", ["linux"], 1, "t1", 1000, "/ws")
     manager.store.add_host("worker-a", ["linux"], 1, "t2", 1000, "/ws")
     manager.store.touch_host("worker-c", 1000)
-    manager.store.touch_host("worker-a", 1000)
+    manager.store.touch_host("worker-a", 1000, protocol=2)
     base = {"id": "bld-f", "repo": "r", "cmd": '["x"]', "image": "i",
             "needs": '["linux"]', "requested": "auto", "tree_id": "t",
             "caches": "[]", "state": "running", "host": "worker-c",
@@ -295,3 +296,54 @@ def test_inflight_failover_remote_no_replacement_and_local(manager):
     changed = manager.reap(now=200)
     assert changed[0]["state"] == "local" and changed[0]["attempts"] == 1
     assert changed[0]["artifacts"] == "[]"
+
+
+def test_retry_lease_removes_old_artifact_and_preserves_next_upload(http_call, host, manager,
+                                                                     tmp_path):
+    manager.cfg["artifact_root"] = str(tmp_path / "artifacts")
+    job = running_job(http_call, host)
+    old = artifact_bundle()
+    artifact_path = "/v1/attempts/%s/artifact" % job["id"]
+    assert raw(http_call.base, "POST", artifact_path, old, hdr(host["token"]))[0] == 200
+    http_call("POST", "/v1/attempts/%s/finish" % job["id"], {"exit": 0}, hdr(host["token"]))
+    http_call("POST", "/v1/jobs/%s/retry" % job["id"], {})
+    stored_path = manager._artifact_path(job["id"])
+    assert os.path.exists(stored_path)
+    http_call("POST", "/v1/hosts/worker-c/heartbeat", {"running": [], "protocol": 2}, hdr(host["token"]))
+    http_call("POST", "/v1/jobs/%s/ready" % job["id"], {})
+    lease = http_call("POST", "/v1/hosts/worker-c/heartbeat", {"running": [], "protocol": 2},
+                      hdr(host["token"]))[1]["lease"]
+    assert lease["generation"] == 2 and not os.path.exists(stored_path)
+    assert manager.store.get_job(job["id"])["artifacts"] == "[]"
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as archive:
+        info = tarfile.TarInfo("new.txt")
+        info.size = 3
+        archive.addfile(info, io.BytesIO(b"new"))
+    new = buf.getvalue()
+    assert raw(http_call.base, "POST", artifact_path + "?generation=2", new,
+               hdr(host["token"]))[0] == 200
+    with open(stored_path, "rb") as handle:
+        assert handle.read() == new
+    stored = manager.store.get_job(job["id"])
+    assert json.loads(stored["artifacts"])[0]["files"] == ["new.txt"]
+    http_call("POST", "/v1/hosts/worker-c/heartbeat", {"running": [job["id"]]},
+              hdr(host["token"]))
+    assert os.path.exists(stored_path)
+
+
+def test_retry_artifact_cleanup_failure_blocks_lease(manager, tmp_path, monkeypatch):
+    manager.cfg["artifact_root"] = str(tmp_path / "artifacts")
+    manager.store.add_host("worker-c", ["linux"], 1, "token", 1000, "/ws")
+    manager.store.touch_host("worker-c", time.time())
+    manager.store.create_job({"id": "artifact-failure", "repo": "r", "cmd": "[]",
+                              "image": "i", "state": "done", "created": 1, "updated": 1})
+    assert manager.retry("artifact-failure")[1] == 200
+    manager.store.update_job("artifact-failure", state="ready", host="worker-c",
+                             workspace="/ws/artifact-failure")
+    monkeypatch.setattr(manager, "_remove_artifact", lambda job_id: False)
+    _, code, error = manager.heartbeat({"running": [], "protocol": 2}, "worker-c")
+    assert code == 409 and "stale artifact" in error["error"]
+    stored = manager.store.get_job("artifact-failure")
+    assert stored["state"] == "ready" and stored["lease_until"] == 0

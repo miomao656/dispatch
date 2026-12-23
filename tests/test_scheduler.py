@@ -22,6 +22,34 @@ def test_host_eligible_checks_status_labels_slots():
     assert not scheduler.host_eligible(host(), spec, 1, 1000, 30)
 
 
+def test_retry_generation_requires_protocol_two():
+    legacy = host()
+    modern = dict(host("modern"), protocol=2)
+    first = {"needs": ["linux"]}
+    retry = {"needs": ["linux"], "generation": 2}
+    assert scheduler.host_eligible(legacy, first, 0, 1000, 30)
+    assert not scheduler.host_eligible(legacy, retry, 0, 1000, 30)
+    assert scheduler.host_eligible(modern, retry, 0, 1000, 30)
+    assert scheduler.pick_host([legacy, modern], retry, {}, 1000, 30)["name"] == "modern"
+    pinned = dict(retry, host="worker-c")
+    assert scheduler.decide(pinned, [legacy], {}, 1000, 30, "/ws", "j") == {
+        "where": "queue"}
+
+
+def test_service_jobs_require_docker_and_never_fall_back_local():
+    native = dict(host(), backend="native")
+    docker = dict(host(), backend="docker")
+    spec = {"needs": ["linux"], "services": True}
+    assert not scheduler.host_eligible(native, spec, 0, 1000, 30)
+    assert scheduler.host_eligible(docker, spec, 0, 1000, 30)
+    assert scheduler.decide(spec, [native], {}, 1000, 30, "/ws", "j") == {
+        "where": "queue"}
+    assert scheduler.decide(dict(spec, where="local"), [docker], {}, 1000, 30,
+                            "/ws", "j") == {"where": "queue"}
+    assert scheduler.decide(spec, [docker], {}, 1000, 30, "/ws", "j")["where"] == "remote"
+    assert not scheduler.host_eligible(host(), spec, 0, 1000, 30)
+
+
 def test_pick_host_prefers_least_loaded_then_name():
     spec = {"needs": ["linux"]}
     hosts = [host("zeta"), host("alpha")]

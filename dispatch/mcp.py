@@ -30,6 +30,7 @@ INSTRUCTIONS = (
     "iOS, CoreAudio/VST3/AU) can use a registered native macOS worker with needs=['darwin'] "
     "(image ignored); with no eligible host, where=auto falls back to local execution, while "
     "where=remote queues. Call images() for worker images and hosts() for current host availability."
+    " Use ack_cancel(job_id) to acknowledge cancellation after confirming a dead worker."
 )
 
 
@@ -127,6 +128,8 @@ TOOLS = [
     _tool("cancel", "Cancel a queued or running job.",
           {"job_id": {"type": "string"}}, ["job_id"]),
     _tool("retry", "Re-queue a finished (done/failed/cancelled) job.",
+          {"job_id": {"type": "string"}}, ["job_id"]),
+    _tool("ack_cancel", "Acknowledge cancellation after confirming the old worker is dead.",
           {"job_id": {"type": "string"}}, ["job_id"]),
     _tool("hosts", "List worker hosts and their state.", {}, []),
     _tool("images", "List default worker images and the commands that auto-select them.", {},
@@ -303,6 +306,13 @@ def call_tool(name, arguments, http):
             raise ValueError("job_id is required")
         code, data = http("POST", "/v1/jobs/%s/retry" % arguments["job_id"], {})
         return _text({"status": code, "job": data}, is_error=code >= 400)
+    if name == "ack_cancel":
+        if not isinstance(arguments.get("job_id"), str) or not arguments["job_id"]:
+            raise ValueError("job_id is required")
+        code, data = http("POST", "/v1/jobs/%s/ack-cancel" % arguments["job_id"], {})
+        job = _job_summary(data) if code == 200 and isinstance(data, dict) else data
+        return _text({"status": code, "job": job},
+                     is_error=code >= 400 or not isinstance(data, dict))
     if name == "hosts":
         code, data = http("GET", "/v1/hosts")
         return _text({"status": code, "hosts": data.get("hosts", []) if isinstance(data, dict) else []},

@@ -4,6 +4,49 @@ All notable user-visible changes are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and releases use
 [Semantic Versioning](https://semver.org/).
 
+## [2.3.0] — 2026-12-23
+
+### Added
+
+- Docker-aware host backends and service-aware placement: sidecar jobs are rejected for
+  `where=local`, wait for an eligible Docker worker instead of using native/local fallback,
+  and expose the backend through heartbeats and public host metadata.
+- Post-readiness sidecar health monitoring with deterministic probe seams, two-failure
+  detection, main-container termination, exit 125, and best-effort lifecycle reporting.
+- Retry generations and preflight removal of stale labelled Docker containers/networks;
+  failed preflight cleanup blocks the new attempt with exit 125.
+- Aggregate CPU/memory budgets shared by the main container and sidecars, including exact
+  memory remainder assignment and server-side minimum-budget validation.
+- Cache identity for canonical caches, CPU, and memory settings in addition to env/services.
+- MCP `ack_cancel(job_id)` recovery, CLI repeatable `--service JSON`, and public sidecar
+  metadata/state reporting with redacted environment keys and a services gauge.
+- Retry artifact cleanup at the next successful lease, preventing stale tarballs from
+  leaking or deleting a new attempt's upload.
+- Agent protocol capability negotiation (`protocol=2`), legacy retry placement guards, and
+  heartbeat-backed running-job cleanup guards.
+- Generation validation for local fallback results and artifacts, including legacy generation-1
+  compatibility and public generation metadata.
+- Serialized attempt log/state/finish mutations and per-execution output-buffer locking.
+
+### Fixed
+
+- Retry leases carry generation and preserve env/services; requeues reset service state and
+  defer stale artifact deletion until the replacement attempt is leased.
+- Attempt endpoints validate generation with compare-and-set updates, public probe details and
+  environment-bearing ready commands are redacted, and legacy hosts require explicit Docker advertisement.
+- Unhealthy/failed sidecar states survive cleanup, and artifact cleanup failure blocks the retry lease
+  with a clear error instead of silently starting with stale output.
+- Host backend migration now uses an atomic `DEFAULT 'native'` ALTER, while new hosts still default to
+  `docker`; protocol and running-job metadata have additive migrations.
+- Artifact uploads are staged and published only after CAS succeeds, retention rechecks attempt identity,
+  and local/remote stale updates cannot overwrite newer attempts.
+- Validation rejects non-finite/overflowing generations and malformed service states without raising;
+  terminal service failures are merged without being revived by non-terminal reports.
+- Readiness and health probe output is redacted from public logs and service status; duplicate active
+  generations are refused visibly instead of being silently ignored.
+- Sidecar hardening now explicitly documents the image-default user/capabilities exception,
+  while main containers retain the existing isolation controls.
+
 ## [2.2.0] — 2026-12-23
 
 ### Added

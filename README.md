@@ -34,7 +34,7 @@ Install one role from a checkout (idempotent and env-driven):
 Or install the client package:
 
 ```bash
-uv tool install "git+https://github.com/miomao656/dispatch@v2.2.0"
+uv tool install "git+https://github.com/miomao656/dispatch@v2.3.0"
 ```
 
 `bootstrap.sh client` writes `~/.local/bin/dispatch` and `dispatch-mcp` wrappers that source
@@ -74,12 +74,21 @@ flowchart LR
 2. The hub chooses a worker, queues the job, or marks it for local fallback.
 3. The client syncs the working tree **directly to the chosen worker** — not through the hub.
 4. The worker runs the command, streams logs through the hub, and reports the result.
-5. Results are cached by tree, command, image, labels, environment and services, so the same job can replay instantly.
+5. Results are cached by tree, command, image, labels, environment, services, canonical caches,
+   CPU and memory budgets, so the same job can replay instantly.
 
 `--where auto` (the default) runs locally if no compatible live worker can take the job; use `--where remote` to
 queue instead. `--host NAME` prefers that worker: a live but busy or draining pin waits in the queue, while a
 stale/offline pin falls through to another live worker or local fallback. One repository runs at most once per
-worker at a time. See [How dispatch works](docs/how-it-works.md) for placement, lifecycle and state diagrams.
+worker at a time. Jobs with `services` are Docker-only: `where=local` is rejected with `services require a Docker
+worker`, and `where=auto` queues when no eligible Docker worker is available instead of falling back to a native
+worker or the requester. See [How dispatch works](docs/how-it-works.md) for placement, lifecycle and state diagrams.
+Existing database rows predate backend advertisement and migrate to `native` until a heartbeat explicitly
+advertises `docker`; newly added hosts default to `docker`.
+Agent heartbeats advertise protocol `2` and the job ids still being cleaned up. Protocol-1/legacy hosts may
+run generation-1 work only; generation-2+ work waits for a protocol-2 host instead of being leased to an
+incompatible worker. A fresh host still reporting a terminal job id also blocks retry/lease until its next
+heartbeat clears that id.
 
 ## Running jobs
 
@@ -92,7 +101,7 @@ worker at a time. See [How dispatch works](docs/how-it-works.md) for placement, 
 | opencode | `opencode mcp add dispatch --global -- ~/.local/bin/dispatch-mcp` |
 | generic | `{"mcpServers": {"dispatch": {"command": "/path/to/dispatch-mcp"}}}` |
 
-MCP tools are `validate`, `explain`, `submit`, `status`, `jobs`, `logs`, `cancel`, `retry`, `hosts`, `images`
+MCP tools are `validate`, `explain`, `submit`, `status`, `jobs`, `logs`, `cancel`, `retry`, `ack_cancel`, `hosts`, `images`
 (DSH exposes `mcp__dispatch__*`; pi/opencode use `dispatch_*`). The shortest agent workflow is:
 
 1. `validate(repo_path)` — uses `.dispatch/build.json` schema 2, legacy `.dispatch.toml`, built-in adapters, or
@@ -161,16 +170,42 @@ service containers and the network on success, failure, timeout, or cancellation
 values are included in cache identity but are not exposed in public job listings or the dashboard.
 Legacy TOML accepts inline JSON objects for `env` and JSON arrays for `services` as well.
 
+The CLI accepts the same declarations directly, with repeatable `--service JSON` flags; each value must
+be one JSON object and is validated by the same `clean_services` path as build plans:
+
+```bash
+dispatch run --repo ~/projects/my-app --image python:3.14 \
+  --env TEST_DATABASE_URL=postgresql://postgres:5432/app \
+  --service '{"name":"db","image":"postgres:18","ready":"pg_isready"}' \
+  -- 'python3 -m pytest -q'
+```
+
 Plans allow at most 8 services, 64 env entries per mapping, 8192-character env values, and
 4096-character readiness probes (string or joined argv); NUL is rejected. `explain` redacts job and
 service env values. Plan env is **not a secret store**: values are stored plaintext in hub SQLite and
 sent to the worker lease, so do not put secrets in build plans.
 
-Sidecars use `--init`, `no-new-privileges`, and a PID limit, and inherit the job's CPU/memory limits.
-They intentionally use the image-default user and capabilities because official entrypoints may need
-to drop privileges themselves; they have no host ports and are isolated on the per-job network.
-Docker execution uses one execute-wide deadline, including sidecar setup; the job runner receives only
-the remaining positive timeout.
+### Sidecar health and aggregate budgets
+
+After all sidecars are ready, a daemon monitor probes each service's `ready` command every
+`service_health_interval` seconds (default 5). Two consecutive failed probes mark that service
+unhealthy, log `agent error: service <name> became unhealthy during job`, kill the main
+container, and make the attempt exit 125. The monitor is stopped and joined before cleanup on success,
+timeout, cancellation, or runner exceptions; jobs without services do not start one. Raw probe stdout,
+stderr, and exception text are never copied into job logs or public service status.
+
+Job `cpus` and `memory_mb` are a total budget shared by the main container and all sidecars
+`N = 1 + len(services)`. CPU is `total/N` for every container. Memory is `total//N` for every
+container, with the remainder assigned to the main container so the sum exactly equals the budget;
+each share must be at least 1 MiB. The server requires `memory_mb >= 8*N` when services are present.
+Without services, the existing per-container limits are unchanged.
+
+Sidecars use `--init`, `no-new-privileges`, and a PID limit. They intentionally retain the
+**image-default user and capabilities**—the documented exception to main-container hardening—because
+official entrypoints may need to drop privileges themselves. They have no host ports, are isolated on
+the per-job network, and receive the aggregate-budget shares above. Docker execution uses one
+execute-wide deadline, including sidecar setup; the job runner receives only the remaining positive
+timeout.
 
 The legacy flat-TOML profile remains supported (no dependency):
 
@@ -205,7 +240,7 @@ workers. If a worker dies with a job running, dispatch reroutes it to another li
 and continues) or, for auto jobs with no replacement, converts it to local execution; a second loss fails it.
 
 If the old worker is known to be dead or gone, an operator can acknowledge its cancellation with
-`POST /v1/jobs/{id}/ack-cancel` or `dispatch ack-cancel <id>`. This is idempotent for an already acknowledged
+`POST /v1/jobs/{id}/ack-cancel`, `dispatch ack-cancel <id>`, or MCP `ack_cancel(job_id)`. This is idempotent for an already acknowledged
 cancelled job and returns 409 for jobs that are not cancelled. Use it only after confirming the old worker is
 gone; a fresh live worker is rejected with 409 unless the job is already acknowledged. A worker restart with an
 empty `running` list acknowledges cancellation through the normal heartbeat.
@@ -214,19 +249,41 @@ still syncs before it runs. Result cache hits are scoped to the repo and bypasse
 the tree hash includes staged and untracked content. A worker is eligible for placement only after its first
 heartbeat.
 
+Public job responses expose sorted `env_keys`, safe sidecar metadata (`name`, `image`, sorted
+`env_keys`), and parsed `service_status` (`name` and validated `state` only); environment values,
+`ready` commands, and probe details are never included. The host-authenticated
+`POST /v1/attempts/{id}/services` route accepts bounded `starting`, `ready`, `unhealthy`, `stopped`,
+and `failed` reports. Unhealthy/failed states are sticky per service name: ready/starting/stopped reports
+cannot revive them, while a new unhealthy/failed report may replace them; a new attempt resets the state.
+`/v1/metrics` includes a `dispatch_jobs_with_services` gauge.
+
+Attempt log, finish, service-state, artifact, and local-fallback result/artifact requests carry the lease
+`generation`; public job responses include it too. Stale or mismatched generations are rejected with HTTP
+409, missing generation is accepted only for legacy generation-1 requests, and local updates use the same
+state/generation compare-and-set guard as remote attempts. Attempt mutations and agent output buffers are
+serialized so concurrent log chunks, service states, finishes, and uploads are not lost.
+
 ### Artifacts, timings and limits
 
 `--artifact 'junit.xml'` (repeatable; relative globs and directories allowed) returns matching workspace files as
 one `tar.gz` per job. JUnit XML inside is summarized (`passed/tests`, failures/errors/skipped, failed case names)
 on the dashboard and job API; `GET /v1/jobs/{id}/artifact` downloads it. Bundles are capped at 25 MiB, stored
-under `artifact_root`, and removed with retention. Retry preserves artifact files so a fast new attempt cannot
-have them deleted. Local-fallback jobs upload through the same store.
+under `artifact_root`, and removed with retention. Requeue leaves the old file and clears stale metadata;
+the next successful retry lease removes the old tarball before the new attempt starts. A subsequent upload
+is preserved and cannot be deleted by that lease cleanup. Uploads are staged to a temporary file and the
+live tarball is replaced only after the state/generation CAS succeeds; failed CAS or replacement leaves the
+old live file untouched. Retention rechecks the row under the attempt lock before deleting an expired
+terminal artifact. Local-fallback jobs upload through the same generation-safe store.
+If stale artifact removal fails, the retry lease is rolled back to `ready` and the heartbeat returns a clear
+HTTP 409 error instead of starting an attempt with a stale tarball.
 
-`--idempotency-key KEY` deduplicates submits. `--cpus` and `--memory-mb` apply Docker limits; local fallback
-honors `--timeout` (exit 124 on expiry). `DISPATCH_LOCAL_SLOTS` (default 1) and `DISPATCH_LOCAL_LOCK_DIR` cap
-concurrent local-fallback runs across processes. Job responses include `timings` (`synced_at`, `started_at`,
-`finished_at`, `wait_seconds`, `run_seconds`); `/v1/metrics` adds wait/run sums, cache-hit count and artifact
-bytes.
+`--idempotency-key KEY` deduplicates submits. For jobs without sidecars, `--cpus` and `--memory-mb` apply
+the existing per-container Docker limits. With sidecars they are aggregate budgets divided as described in
+**Sidecar health and aggregate budgets**; invalid small service budgets are rejected with HTTP 400. Local
+fallback honors `--timeout` (exit 124 on expiry). `DISPATCH_LOCAL_SLOTS` (default 1) and
+`DISPATCH_LOCAL_LOCK_DIR` cap concurrent local-fallback runs across processes. Job responses include
+`timings` (`synced_at`, `started_at`, `finished_at`, `wait_seconds`, `run_seconds`); `/v1/metrics` adds
+wait/run sums, cache-hit count, artifact bytes, and the services gauge.
 
 ### Hosts, SSH and native workers
 
@@ -265,6 +322,9 @@ The agent cleans up after every build; no cron or manual sweep is needed for nor
 - **Orphan containers** carry `dispatch.managed=1` and `dispatch.job=<id>` labels plus `--init`; a container
   whose job is no longer running (agent crash, cancel race) is killed and force-removed on housekeeping.
   Timeouts and a broken log pipe also kill and `docker rm -f` the container, with a client-side fallback.
+- **Retry preflight:** a lease with `generation > 1` lists and removes stale managed containers and networks
+  carrying the same `dispatch.job=<id>` label before creating new resources. Listing or removal failure logs
+  `agent error:` and exits 125 without starting the job; generation-1 attempts skip this preflight.
 - **Cleanup failures stay pending** instead of being acknowledged. Failed sidecar/network removals remain
   tracked and the job remains in `running` while housekeeping retries them. Cancelled jobs can be retried
   only after `cancel_ack=1`, even when the recorded worker is stale or missing. Cleanup retries are serialized
@@ -288,7 +348,7 @@ The agent cleans up after every build; no cron or manual sweep is needed for nor
 | [docs/how-it-works.md](docs/how-it-works.md) | diagrams and explained states: placement, job lifecycle, heartbeats |
 | [docs/harness-integration.md](docs/harness-integration.md) | per-harness wiring, reload semantics and agent guidance |
 | [docs/harness-ux-research.md](docs/harness-ux-research.md) | research: simpler MCP and session flows for coding agents |
-| [USE-CASES.md](USE-CASES.md) | supported contract: 66 use cases → the test proving each |
+| [USE-CASES.md](USE-CASES.md) | supported contract: 84 use cases → the test proving each |
 | [docs/versioning.md](docs/versioning.md) | stable interfaces, SemVer and deprecation policy |
 | [CHANGELOG.md](CHANGELOG.md) | release history of user-visible changes |
 | [deploy/README.md](deploy/README.md) | generic hub, Docker, systemd and native worker deployment templates |

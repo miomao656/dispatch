@@ -38,6 +38,9 @@ SORT_ORDERS = ("asc", "desc")
 HOST_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@-]*$")
 SSH_HOST_RE = re.compile(r"^[A-Za-z0-9._@:%\[\]-]+$")
+SERVICE_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
+SERVICE_STATE_NAMES = {"starting", "ready", "unhealthy", "stopped", "failed"}
+MAX_SERVICE_DETAIL = 1000
 
 
 def _clean_ssh_host(value):
@@ -86,6 +89,38 @@ def _clean_image(value):
     return value if IMAGE_RE.fullmatch(value) else None
 
 
+def _clean_service_states(body):
+    """Validate the host-authenticated sidecar state report."""
+    if not isinstance(body, dict):
+        raise ValueError("body must be a JSON object")
+    raw = body.get("services")
+    if not isinstance(raw, list) or len(raw) > 8:
+        raise ValueError("services must be a list of at most 8 state objects")
+    cleaned = []
+    for index, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise ValueError("services[%d] must be an object" % index)
+        unknown = set(item) - {"name", "state", "detail"}
+        if unknown:
+            raise ValueError("services[%d] has unknown key(s): %s"
+                             % (index, ", ".join(sorted(str(key) for key in unknown))))
+        name = item.get("name")
+        if not isinstance(name, str) or not SERVICE_NAME_RE.fullmatch(name):
+            raise ValueError("services[%d].name must be a DNS-safe alias" % index)
+        state = item.get("state")
+        if not isinstance(state, str) or state not in SERVICE_STATE_NAMES:
+            raise ValueError("services[%d].state is invalid" % index)
+        entry = {"name": name, "state": state}
+        if "detail" in item:
+            detail = item["detail"]
+            if not isinstance(detail, str) or len(detail) > MAX_SERVICE_DETAIL:
+                raise ValueError("services[%d].detail must be a string of at most %d characters"
+                                 % (index, MAX_SERVICE_DETAIL))
+            entry["detail"] = detail
+        cleaned.append(entry)
+    return cleaned
+
+
 def _metric_label(value):
     return str(value).replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
 
@@ -126,6 +161,73 @@ def _job_elapsed(job, now):
     return max(0.0, now - float(job["created"]))
 
 
+def _json_load(value, default):
+    try:
+        return json.loads(value or default)
+    except (TypeError, ValueError):
+        return json.loads(default)
+
+
+def _host_running(host):
+    """Return the last heartbeat's job ids, ignoring malformed legacy data."""
+    raw = _json_load(host.get("running"), "[]")
+    if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
+        return set()
+    return set(raw)
+
+
+def _merge_service_states(raw, incoming):
+    """Merge reports without allowing non-terminal reports to revive a failure."""
+    existing = _json_load(raw, "[]")
+    if not isinstance(existing, list):
+        existing = []
+    merged = [dict(entry) if isinstance(entry, dict) else entry for entry in existing]
+    positions = {
+        entry.get("name"): index for index, entry in enumerate(merged)
+        if isinstance(entry, dict) and isinstance(entry.get("name"), str)
+    }
+    for entry in incoming:
+        index = positions.get(entry["name"])
+        if index is None:
+            positions[entry["name"]] = len(merged)
+            merged.append(dict(entry))
+            continue
+        previous = merged[index]
+        if (previous.get("state") in ("unhealthy", "failed")
+                and entry["state"] in ("ready", "starting", "stopped")):
+            continue
+        merged[index] = dict(entry)
+    return json.dumps(merged, sort_keys=True)
+
+
+def _attempt_generation_error(job, generation):
+    """Return (HTTP status, message) for a stale or missing attempt generation."""
+    current = int(job.get("generation") or 1)
+    if generation is None:
+        if current != 1:
+            return 409, "generation is required for retry attempts"
+        return None, None
+    if isinstance(generation, bool):
+        return 400, "generation must be an integer"
+    if isinstance(generation, float) and not math.isfinite(generation):
+        return 400, "generation must be an integer"
+    try:
+        requested = int(generation)
+    except (TypeError, ValueError, OverflowError):
+        return 400, "generation must be an integer"
+    if isinstance(generation, float) and not generation.is_integer():
+        return 400, "generation must be an integer"
+    if requested < 1 or requested > 2**63 - 1:
+        return 400, "generation must be an integer"
+    if requested != current:
+        return 409, "stale attempt generation"
+    return None, None
+
+
+class ArtifactCleanupError(RuntimeError):
+    """Raised when a retry cannot remove its previous artifact safely."""
+
+
 class Manager:
     """All business logic; the HTTP handler is a thin shell over it."""
 
@@ -133,6 +235,7 @@ class Manager:
         self.cfg = dict(DEFAULTS)
         self.cfg.update(cfg)
         self.store = store if store is not None else Store(":memory:")
+        self._attempt_lock = threading.RLock()
 
     # -- client API ----------------------------------------------------
     def submit(self, spec):
@@ -162,6 +265,8 @@ class Manager:
         where = spec.get("where") or "auto"
         if where not in ("auto", "local", "remote"):
             return None, 400, {"error": "where must be auto, local or remote"}
+        if where == "local" and services:
+            return None, 400, {"error": "services require a Docker worker"}
         requested_host = spec.get("host") or ""
         if not isinstance(requested_host, str):
             return None, 400, {"error": "host must be a string"}
@@ -197,6 +302,9 @@ class Manager:
                 return None, 400, {"error": "memory_mb must be a positive integer"}
             if memory_mb <= 0:
                 return None, 400, {"error": "memory_mb must be a positive integer"}
+        if services and memory_mb is not None and memory_mb < 8 * (1 + len(services)):
+            return None, 400, {
+                "error": "memory_mb must be at least 8 MiB per container with services"}
         idem = spec.get("idempotency_key") or ""
         if idem and (not isinstance(idem, str) or len(idem.strip()) > 200):
             return None, 400, {"error": "idempotency_key must be at most 200 characters"}
@@ -217,13 +325,15 @@ class Manager:
         needs_json = json.dumps(sorted(needs))
         env_json = json.dumps(env, sort_keys=True)
         services_json = json.dumps(services, sort_keys=True)
+        caches_json = json.dumps(caches, sort_keys=True)
         if idem:
             existing = self.store.find_idempotent(idem)
             if existing:
                 return existing, 202, None
         cached = (None if artifacts else self.store.find_cache(
             spec.get("tree_id", ""), cmd_json, image, needs_json, now,
-            self.cfg["cache_ttl"], repo, env_json, services_json))
+            self.cfg["cache_ttl"], repo, env_json, services_json,
+            caches_json, cpus, memory_mb))
         base = {
             "id": job_id, "repo": repo, "repo_path": repo_path,
             "cmd": cmd_json, "image": image,
@@ -232,7 +342,7 @@ class Manager:
             "requested": where,
             "requested_host": requested_host,
             "tree_id": spec.get("tree_id") or "",
-            "caches": json.dumps(caches),
+            "caches": caches_json,
             "artifact_patterns": json.dumps(artifacts),
             "idempotency_key": idem,
             "cpus": cpus, "memory_mb": memory_mb,
@@ -250,7 +360,8 @@ class Manager:
         running = {h["name"]: self.store.running_count(h["name"]) for h in hosts}
         busy = {h["name"]: scheduler.repo_busy(jobs, h["name"]) for h in hosts}
         placement = scheduler.decide(
-            {"needs": needs, "where": where, "repo": repo, "host": requested_host},
+            {"needs": needs, "where": where, "repo": repo, "host": requested_host,
+             "services": bool(services), "generation": 1},
             hosts, running, now, self.cfg["staleness"], self.cfg["workspace_root"],
             job_id, busy)
         host_by_name = {host["name"]: host for host in hosts}
@@ -332,22 +443,32 @@ class Manager:
         return self.store.update_job(job_id, **fields), 200, None
 
     def local_result(self, job_id, body):
-        job = self.store.get_job(job_id)
-        if not job:
-            return None, 404, {"error": "unknown job"}
-        if job["state"] != "local":
-            return None, 409, {"error": "job is %s, not local" % job["state"]}
-        parsed, error = _result_fields(body)
-        if error:
-            return None, 400, error
-        exit_code, duration, logs = parsed
-        now = time.time()
-        job = self.store.update_job(
-            job_id, state="done" if exit_code == 0 else "failed",
-            exit_code=exit_code, duration=duration,
-            logs=self._capped(job["logs"], logs), updated=now,
-            finished_at=now)
-        return job, 200, None
+        if not isinstance(body, dict):
+            return None, 400, {"error": "body must be a JSON object"}
+        with self._attempt_lock:
+            job = self.store.get_job(job_id)
+            if not job:
+                return None, 404, {"error": "unknown job"}
+            code, error = _attempt_generation_error(job, body.get("generation"))
+            if error:
+                return None, code, {"error": error}
+            if job["state"] != "local":
+                return None, 409, {"error": "job is %s, not local" % job["state"]}
+            parsed, error = _result_fields(body)
+            if error:
+                return None, 400, error
+            exit_code, duration, logs = parsed
+            now = time.time()
+            expected = {"state": "local", "generation": int(job.get("generation") or 1),
+                        "logs": job["logs"]}
+            job = self.store.update_job_cas(
+                job_id, expected,
+                {"state": "done" if exit_code == 0 else "failed",
+                 "exit_code": exit_code, "duration": duration,
+                 "logs": self._capped(job["logs"], logs), "finished_at": now}, now)
+            if job is None:
+                return None, 409, {"error": "local attempt state or generation changed"}
+            return job, 200, None
 
     def cancel(self, job_id):
         job = self.store.get_job(job_id)
@@ -365,19 +486,25 @@ class Manager:
                                      finished_at=now), 200, None
 
     def retry(self, job_id):
-        job = self.store.get_job(job_id)
-        if not job:
-            return None, 404, {"error": "unknown job"}
-        if job["state"] not in TERMINAL:
-            return None, 409, {"error": "job is still %s" % job["state"]}
-        now = time.time()
-        if job["state"] == "cancelled" and job.get("cancel_ack", 1) != 1:
-            return None, 409, {
-                "error": "worker is still stopping the cancelled job; retry shortly"}
-        updated = self.store.requeue_job(job_id, job["state"], now)
-        if updated is None:
-            return None, 409, {"error": "job state changed; refresh and retry"}
-        return updated, 200, None
+        with self._attempt_lock:
+            job = self.store.get_job(job_id)
+            if not job:
+                return None, 404, {"error": "unknown job"}
+            if job["state"] not in TERMINAL:
+                return None, 409, {"error": "job is still %s" % job["state"]}
+            now = time.time()
+            host = self.store.get_host(job.get("host") or "")
+            if (host and scheduler.host_fresh(host, now, self.cfg["staleness"])
+                    and job_id in _host_running(host)):
+                return None, 409, {
+                    "error": "worker is still cleaning up the previous job; retry shortly"}
+            if job["state"] == "cancelled" and job.get("cancel_ack", 1) != 1:
+                return None, 409, {
+                    "error": "worker is still stopping the cancelled job; retry shortly"}
+            updated = self.store.requeue_job(job_id, job["state"], now)
+            if updated is None:
+                return None, 409, {"error": "job state changed; refresh and retry"}
+            return updated, 200, None
 
     def ack_cancel(self, job_id):
         job = self.store.get_job(job_id)
@@ -442,7 +569,9 @@ class Manager:
         return {"name": host["name"], "labels": json.loads(host["labels"]),
                 "slots": host["slots"], "uid": host["uid"],
                 "ssh_host": host["ssh_host"],
-                "workspace_root": host["workspace_root"], "token": token}, 201, None
+                "workspace_root": host["workspace_root"], "backend": host["backend"],
+                "protocol": host["protocol"],
+                "token": token}, 201, None
 
     def hosts(self):
         return [self.public_host(h) for h in self.store.list_hosts()]
@@ -519,6 +648,8 @@ class Manager:
     def public_host(self, host):
         out = {k: host[k] for k in ("name", "ssh_host", "slots", "uid", "status",
                                     "last_seen", "workspace_root")}
+        out["backend"] = host.get("backend", "native")
+        out["protocol"] = int(host.get("protocol") or 1)
         if out["status"] == "ready" and not scheduler.host_fresh(
                 host, time.time(), self.cfg["staleness"]):
             out["status"] = "stale"
@@ -548,40 +679,56 @@ class Manager:
         workspace_root = body.get("workspace_root")
         if workspace_root is not None and not isinstance(workspace_root, str):
             return None, 400, {"error": "workspace_root must be a string"}
-        now = time.time()
-        self.store.touch_host(host_name, now, workspace_root)
-        host = self.store.get_host(host_name) or host
-        cancels = []
-        for job_id in running:
-            job = self.store.get_job(job_id)
-            if not job or job["host"] != host_name:
-                continue
-            if job["state"] == "cancelled":
-                if job.get("cancel_ack", 1) != 1:
-                    cancels.append(job_id)
-            elif job["state"] == "running":
-                self.store.update_job(job_id, lease_until=now + self.cfg["lease_ttl"])
-        for job in self.store.list_jobs():
-            if (job["host"] == host_name and job["state"] == "cancelled"
-                    and job.get("cancel_ack", 1) != 1 and job["id"] not in running_set):
-                self.store.update_job(job["id"], cancel_ack=1)
-        self._assign_queued(host, now)
-        lease = self._lease(host, now)
-        return {"lease": lease, "cancel": cancels}, 200, None
+        backend = body.get("backend")
+        if backend is not None and backend not in ("docker", "native"):
+            return None, 400, {"error": "backend must be docker or native"}
+        protocol = body["protocol"] if "protocol" in body else 1
+        if isinstance(protocol, bool) or not isinstance(protocol, int) or protocol < 1:
+            return None, 400, {"error": "protocol must be a positive integer"}
+        with self._attempt_lock:
+            now = time.time()
+            self.store.touch_host(host_name, now, workspace_root, backend=backend,
+                                  protocol=protocol, running=running)
+            host = self.store.get_host(host_name) or host
+            cancels = []
+            for job_id in running:
+                job = self.store.get_job(job_id)
+                if not job or job["host"] != host_name:
+                    continue
+                if job["state"] == "cancelled":
+                    if job.get("cancel_ack", 1) != 1:
+                        cancels.append(job_id)
+                elif job["state"] == "running":
+                    self.store.update_job(job_id, lease_until=now + self.cfg["lease_ttl"])
+            for job in self.store.list_jobs():
+                if (job["host"] == host_name and job["state"] == "cancelled"
+                        and job.get("cancel_ack", 1) != 1 and job["id"] not in running_set):
+                    self.store.update_job(job["id"], cancel_ack=1)
+            self._assign_queued(host, now)
+            try:
+                lease = self._lease(host, now)
+            except ArtifactCleanupError as exc:
+                return None, 409, {"error": str(exc)}
+            return {"lease": lease, "cancel": cancels}, 200, None
 
     def _assign_queued(self, host, now):
         if host["status"] != "ready":
             return
         jobs = self.store.list_jobs()
+        reported_running = _host_running(host)
         load = sum(1 for job in jobs if job["host"] == host["name"]
                    and job["state"] in ("running", "ready", "pending_sync"))
         busy = scheduler.repo_busy(jobs, host["name"])
         for job in jobs:
             if job["state"] != "queued":
                 continue
+            if job["id"] in reported_running:
+                continue
             spec = {"needs": json.loads(job["needs"] or "[]"),
                     "where": job["requested"] or "auto", "repo": job["repo"],
-                    "host": job["requested_host"] or ""}
+                    "host": job["requested_host"] or "",
+                    "services": bool(json.loads(job.get("services") or "[]")),
+                    "generation": int(job.get("generation") or 1)}
             if not scheduler.host_eligible(host, spec, load, now, self.cfg["staleness"]):
                 continue
             if job["repo"] in busy:
@@ -603,13 +750,45 @@ class Manager:
         if self.store.running_count(host["name"]) >= int(host["slots"]):
             return None
         busy = scheduler.repo_busy(self.store.list_jobs(), host["name"])
+        reported_running = _host_running(host)
         for job in self.store.list_jobs():
             if job["state"] != "ready" or job["host"] != host["name"]:
                 continue
+            if job["id"] in reported_running:
+                continue
+            generation = int(job.get("generation") or 1)
+            if generation > 1 and int(host.get("protocol") or 1) < 2:
+                continue
             if job["repo"] in busy:
                 continue
-            if not self.store.claim_ready(job["id"], host["name"], now, self.cfg["lease_ttl"]):
+            if (json.loads(job.get("services") or "[]")
+                    and host.get("backend", "native") != "docker"):
                 continue
+            with self._attempt_lock:
+                host = self.store.get_host(host["name"]) or host
+                if (job["id"] in _host_running(host)
+                        or (generation > 1 and int(host.get("protocol") or 1) < 2)
+                        or not self.store.claim_ready(job["id"], host["name"], now,
+                                                      self.cfg["lease_ttl"])):
+                    continue
+                claimed = self.store.get_job(job["id"])
+                if claimed is None:
+                    continue
+                job = claimed
+                if generation > 1:
+                    # A retry must not inherit the previous attempt's tarball.
+                    cleanup = self._remove_artifact_for_attempt(job)
+                    if cleanup is None:
+                        continue
+                    if not cleanup:
+                        expected = {"state": "running", "host": host["name"],
+                                    "generation": generation}
+                        self.store.update_job_cas(
+                            job["id"], expected,
+                            {"state": "ready", "lease_until": 0,
+                             "error": "stale artifact cleanup failed"}, now)
+                        raise ArtifactCleanupError(
+                            "could not remove stale artifact for job %s" % job["id"])
             return {"job": job["id"], "cmd": json.loads(job["cmd"]),
                     "image": job["image"], "workspace": job["workspace"],
                     "timeout_s": job["timeout_s"],
@@ -618,7 +797,7 @@ class Manager:
                     "caches": json.loads(job["caches"] or "[]"),
                     "artifact_patterns": json.loads(job["artifact_patterns"] or "[]"),
                     "cpus": job.get("cpus"), "memory_mb": job.get("memory_mb"),
-                    "uid": host["uid"]}
+                    "uid": host["uid"], "generation": job.get("generation", 1)}
         return None
 
     def _capped(self, existing, extra):
@@ -629,34 +808,78 @@ class Manager:
             logs = marker + logs[-cap:] if cap else marker
         return logs
 
-    def append_log(self, job_id, chunk, host_name):
-        job = self.store.get_job(job_id)
-        if not job or job["host"] != host_name:
-            return None, 404, {"error": "unknown job for host"}
-        if not isinstance(chunk, str):
-            return None, 400, {"error": "chunk must be a string"}
-        if job["state"] != "running":
-            return {"ok": True, "ignored": job["state"]}, 200, None
-        self.store.update_job(job_id, logs=self._capped(job["logs"], chunk),
-                              updated=time.time())
-        return {"ok": True}, 200, None
+    def append_log(self, job_id, chunk, host_name, generation=None):
+        with self._attempt_lock:
+            job = self.store.get_job(job_id)
+            if not job or job["host"] != host_name:
+                return None, 404, {"error": "unknown job for host"}
+            code, error = _attempt_generation_error(job, generation)
+            if error:
+                return None, code, {"error": error}
+            if not isinstance(chunk, str):
+                return None, 400, {"error": "chunk must be a string"}
+            if job["state"] != "running":
+                return {"ok": True, "ignored": job["state"]}, 200, None
+            expected = {"state": "running", "host": host_name,
+                        "generation": int(job.get("generation") or 1),
+                        "logs": job["logs"]}
+            updated = self.store.update_job_cas(
+                job_id, expected, {"logs": self._capped(job["logs"], chunk)}, time.time())
+            if updated is None:
+                return None, 409, {"error": "attempt state or generation changed"}
+            return {"ok": True}, 200, None
 
-    def finish(self, job_id, body, host_name):
-        job = self.store.get_job(job_id)
-        if not job or job["host"] != host_name:
-            return None, 404, {"error": "unknown job for host"}
-        if job["state"] != "running":
-            return {"ok": True, "ignored": job["state"]}, 200, None
-        parsed, error = _result_fields(body)
-        if error:
-            return None, 400, error
-        exit_code, duration, logs = parsed
-        now = time.time()
-        return self.store.update_job(
-            job_id, state="done" if exit_code == 0 else "failed",
-            exit_code=exit_code, duration=duration,
-            logs=self._capped(job["logs"], logs),
-            lease_until=0, updated=now, finished_at=now), 200, None
+    def record_service_state(self, job_id, body, host_name, generation=None):
+        with self._attempt_lock:
+            job = self.store.get_job(job_id)
+            if not job or job["host"] != host_name:
+                return None, 404, {"error": "unknown job for host"}
+            code, error = _attempt_generation_error(job, generation)
+            if error:
+                return None, code, {"error": error}
+            try:
+                states = _clean_service_states(body)
+            except ValueError as exc:
+                return None, 400, {"error": str(exc)}
+            if job["state"] != "running":
+                return {"ok": True, "ignored": job["state"]}, 200, None
+            expected = {"state": "running", "host": host_name,
+                        "generation": int(job.get("generation") or 1),
+                        "services_state": job["services_state"]}
+            updated = self.store.update_job_cas(
+                job_id, expected,
+                {"services_state": _merge_service_states(job["services_state"], states)},
+                time.time())
+            if updated is None:
+                return None, 409, {"error": "attempt state or generation changed"}
+            return {"ok": True}, 200, None
+
+    def finish(self, job_id, body, host_name, generation=None):
+        with self._attempt_lock:
+            job = self.store.get_job(job_id)
+            if not job or job["host"] != host_name:
+                return None, 404, {"error": "unknown job for host"}
+            code, error = _attempt_generation_error(job, generation)
+            if error:
+                return None, code, {"error": error}
+            if job["state"] != "running":
+                return {"ok": True, "ignored": job["state"]}, 200, None
+            parsed, error = _result_fields(body)
+            if error:
+                return None, 400, error
+            exit_code, duration, logs = parsed
+            now = time.time()
+            expected = {"state": "running", "host": host_name,
+                        "generation": int(job.get("generation") or 1),
+                        "logs": job["logs"]}
+            updated = self.store.update_job_cas(
+                job_id, expected,
+                {"state": "done" if exit_code == 0 else "failed", "exit_code": exit_code,
+                 "duration": duration, "logs": self._capped(job["logs"], logs),
+                 "lease_until": 0, "finished_at": now}, now)
+            if updated is None:
+                return None, 409, {"error": "attempt state or generation changed"}
+            return updated, 200, None
 
     # -- artifacts -----------------------------------------------------
     def _artifact_path(self, job_id):
@@ -666,29 +889,56 @@ class Manager:
 
     def _remove_artifact(self, job_id):
         path = self._artifact_path(job_id)
-        if path:
-            try:
-                os.remove(path)
-            except OSError:
-                pass
+        if not path:
+            return False
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        return True
 
-    def store_artifact(self, job_id, data, host_name):
-        job = self.store.get_job(job_id)
-        if not job or job["host"] != host_name:
-            return None, 404, {"error": "unknown job for host"}
-        if job["state"] != "running":
-            return None, 409, {"error": "job is %s, not running" % job["state"]}
-        return self._store_artifact_data(job_id, data)
+    def _remove_artifact_for_attempt(self, job):
+        """Remove a tarball only while the same attempt still owns the row."""
+        with self._attempt_lock:
+            current = self.store.get_job(job["id"])
+            if current is None:
+                return None
+            if (current["state"] != job["state"]
+                    or int(current.get("generation") or 1)
+                    != int(job.get("generation") or 1)):
+                return None
+            return self._remove_artifact(job["id"])
 
-    def store_local_artifact(self, job_id, data):
-        job = self.store.get_job(job_id)
-        if not job:
-            return None, 404, {"error": "unknown job"}
-        if job["state"] != "local":
-            return None, 409, {"error": "job is %s, not local" % job["state"]}
-        return self._store_artifact_data(job_id, data)
+    def store_artifact(self, job_id, data, host_name, generation=None):
+        with self._attempt_lock:
+            job = self.store.get_job(job_id)
+            if not job or job["host"] != host_name:
+                return None, 404, {"error": "unknown job for host"}
+            code, error = _attempt_generation_error(job, generation)
+            if error:
+                return None, code, {"error": error}
+            if job["state"] != "running":
+                return None, 409, {"error": "job is %s, not running" % job["state"]}
+            expected = {"state": "running", "host": host_name,
+                        "generation": int(job.get("generation") or 1)}
+            return self._store_artifact_data(job_id, data, expected=expected)
 
-    def _store_artifact_data(self, job_id, data):
+    def store_local_artifact(self, job_id, data, generation=None):
+        with self._attempt_lock:
+            job = self.store.get_job(job_id)
+            if not job:
+                return None, 404, {"error": "unknown job"}
+            code, error = _attempt_generation_error(job, generation)
+            if error:
+                return None, code, {"error": error}
+            if job["state"] != "local":
+                return None, 409, {"error": "job is %s, not local" % job["state"]}
+            expected = {"state": "local", "generation": int(job.get("generation") or 1)}
+            return self._store_artifact_data(job_id, data, expected=expected)
+
+    def _store_artifact_data(self, job_id, data, expected=None):
         if not data:
             return None, 400, {"error": "empty artifact"}
         if len(data) > int(self.cfg["max_artifact_bytes"]):
@@ -698,15 +948,27 @@ class Manager:
             return None, 400, {"error": "invalid job id"}
         os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp = path + ".tmp"
-        with open(tmp, "wb") as fh:
-            fh.write(data)
-        os.replace(tmp, path)
-        files, summary = parse_bundle(data)
-        meta = [{"name": os.path.basename(path), "size": len(data),
-                 "sha256": hashlib.sha256(data).hexdigest(), "files": files}]
-        self.store.update_job(
-            job_id, artifacts=json.dumps(meta),
-            test_summary=json.dumps(summary) if summary else None)
+        try:
+            with open(tmp, "wb") as fh:
+                fh.write(data)
+            files, summary = parse_bundle(data)
+            meta = [{"name": os.path.basename(path), "size": len(data),
+                     "sha256": hashlib.sha256(data).hexdigest(), "files": files}]
+            fields = {"artifacts": json.dumps(meta),
+                      "test_summary": json.dumps(summary) if summary else None}
+            if expected is None:
+                self.store.update_job(job_id, **fields)
+            else:
+                updated = self.store.update_job_cas(job_id, expected, fields, time.time())
+                if updated is None:
+                    return None, 409, {"error": "attempt state or generation changed"}
+            # Publish the live tarball only after the database CAS succeeds.
+            os.replace(tmp, path)
+        finally:
+            try:
+                os.remove(tmp)
+            except FileNotFoundError:
+                pass
         return {"artifact": meta[0], "test_summary": summary}, 200, None
 
     def get_artifact(self, job_id):
@@ -727,12 +989,14 @@ class Manager:
 
     # -- upkeep / views ------------------------------------------------
     def _requeue_lost_worker(self, job, now):
-        self._remove_artifact(job["id"])
         hosts = [host for host in self.store.list_hosts() if host["name"] != job["host"]]
         jobs = self.store.list_jobs()
         running = {host["name"]: self.store.running_count(host["name"]) for host in hosts}
         busy = {host["name"]: scheduler.repo_busy(jobs, host["name"]) for host in hosts}
-        spec = {"needs": json.loads(job["needs"] or "[]"), "repo": job["repo"]}
+        services = bool(json.loads(job.get("services") or "[]"))
+        generation = int(job.get("generation") or 1) + 1
+        spec = {"needs": json.loads(job["needs"] or "[]"), "repo": job["repo"],
+                "services": services, "generation": generation}
         host = scheduler.pick_host(hosts, spec, running, now, self.cfg["staleness"], busy)
         if host:
             root = (host.get("workspace_root") or self.cfg["workspace_root"]).rstrip("/")
@@ -742,15 +1006,25 @@ class Manager:
                     "attempts": 1, "lease_until": 0, "synced_at": None,
                     "started_at": None, "finished_at": None,
                     "artifacts": "[]", "test_summary": None,
+                    "generation": generation, "services_state": "[]",
                     "error": "worker lost lease; rerouted to %s" % host["name"]}
         if job["requested"] == "remote":
             return {"state": "failed", "attempts": 1, "lease_until": 0,
                     "error": "infra: lost lease; no replacement worker",
                     "finished_at": now}
+        if services:
+            # A sidecar job must wait for a Docker worker, never run locally.
+            return {"state": "queued", "host": None, "workspace": None, "ssh_host": "",
+                    "attempts": 1, "lease_until": 0, "synced_at": None,
+                    "started_at": None, "finished_at": None,
+                    "artifacts": "[]", "test_summary": None,
+                    "generation": generation, "services_state": "[]",
+                    "error": "worker lost lease; awaiting a Docker worker"}
         return {"state": "local", "host": None, "workspace": None, "ssh_host": "",
                 "attempts": 1, "lease_until": 0, "synced_at": None,
                 "started_at": now, "finished_at": None,
                 "artifacts": "[]", "test_summary": None,
+                "generation": generation, "services_state": "[]",
                 "error": "worker lost lease; running locally"}
 
     def reap(self, now=None):
@@ -772,17 +1046,27 @@ class Manager:
             if update:
                 if update.get("state") in TERMINAL:
                     update.setdefault("finished_at", now)
-                expected = {"state": job["state"]}
+                expected = {"state": job["state"],
+                            "generation": int(job.get("generation") or 1)}
                 if job["state"] == "running":
                     expected["lease_until"] = job["lease_until"]
-                result = self.store.update_job_cas(job["id"], expected, update, now)
+                with self._attempt_lock:
+                    result = self.store.update_job_cas(job["id"], expected, update, now)
                 if result:
                     changed.append(result)
         cutoff = now - float(self.cfg["job_ttl"])
-        for job in self.store.list_jobs():
-            if job["state"] in TERMINAL and float(job["updated"]) < cutoff:
-                self._remove_artifact(job["id"])
-        self.store.purge_terminal(cutoff)
+        with self._attempt_lock:
+            for job in self.store.list_jobs():
+                if job["state"] not in TERMINAL or float(job["updated"]) >= cutoff:
+                    continue
+                current = self.store.get_job(job["id"])
+                if (current is not None and current["state"] in TERMINAL
+                        and current["state"] == job["state"]
+                        and int(current.get("generation") or 1)
+                        == int(job.get("generation") or 1)
+                        and current.get("updated") == job.get("updated")):
+                    self._remove_artifact(job["id"])
+            self.store.purge_terminal(cutoff)
         return changed
 
     def status(self):
@@ -810,6 +1094,10 @@ class Manager:
         lines += ["# HELP dispatch_cache_hits_total cached jobs in the retained window",
                   "# TYPE dispatch_cache_hits_total gauge",
                   "dispatch_cache_hits_total %d" % cache_hits]
+        service_jobs = sum(1 for job in jobs if _json_load(job.get("services"), "[]"))
+        lines += ["# HELP dispatch_jobs_with_services jobs with sidecar services",
+                  "# TYPE dispatch_jobs_with_services gauge",
+                  "dispatch_jobs_with_services %d" % service_jobs]
         now = time.time()
         wait_values = []
         for job in jobs:
@@ -842,10 +1130,39 @@ class Manager:
                                    "ssh_host", "exit_code", "duration", "attempts", "cache_hit",
                                    "client_platform",
                                    "created", "updated")}
+        out["generation"] = int(job.get("generation") or 1)
         out["cache_hit"] = bool(job["cache_hit"])
         out["cmd"] = json.loads(job["cmd"])
         out["needs"] = json.loads(job["needs"] or "[]")
         out["caches"] = json.loads(job["caches"] or "[]")
+        env = _json_load(job.get("env"), "{}")
+        if not isinstance(env, dict):
+            env = {}
+        out["env_keys"] = sorted(env)
+        raw_services = _json_load(job.get("services"), "[]")
+        if not isinstance(raw_services, list):
+            raw_services = []
+        out["services"] = []
+        for service in raw_services:
+            if not isinstance(service, dict):
+                continue
+            service_env = service.get("env") or {}
+            if not isinstance(service_env, dict):
+                service_env = {}
+            out["services"].append({
+                "name": service.get("name"), "image": service.get("image"),
+                "env_keys": sorted(service_env)})
+        service_status = _json_load(job.get("services_state"), "[]")
+        out["service_status"] = []
+        if isinstance(service_status, list):
+            for entry in service_status:
+                if not isinstance(entry, dict):
+                    continue
+                if (isinstance(entry.get("name"), str)
+                        and isinstance(entry.get("state"), str)
+                        and entry.get("state") in SERVICE_STATE_NAMES):
+                    out["service_status"].append(
+                        {"name": entry["name"], "state": entry["state"]})
         if include_logs:
             out["logs"] = job["logs"] or ""
         out["error"] = job["error"]
@@ -1047,6 +1364,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._attempt(path.split("/")[3], body, log=True)
         if path.startswith("/v1/attempts/") and path.endswith("/finish"):
             return self._attempt(path.split("/")[3], body, log=False)
+        if path.startswith("/v1/attempts/") and path.endswith("/services"):
+            return self._services(path.split("/")[3], body)
         return self._send(404, {"error": "not found"})
 
     def do_DELETE(self):
@@ -1089,10 +1408,26 @@ class Handler(BaseHTTPRequestHandler):
         host_name = self._host_ok()
         if not host_name:
             return self._send(401, {"error": "host token required"})
+        generation = body.get("generation")
+        if generation is None:
+            generation = self.headers.get("X-Dispatch-Generation")
         if log:
-            payload, code, err = self.manager.append_log(job_id, body.get("chunk", ""), host_name)
+            payload, code, err = self.manager.append_log(
+                job_id, body.get("chunk", ""), host_name, generation=generation)
         else:
-            payload, code, err = self.manager.finish(job_id, body, host_name)
+            payload, code, err = self.manager.finish(
+                job_id, body, host_name, generation=generation)
+        return self._send(code, err if err else payload)
+
+    def _services(self, job_id, body):
+        host_name = self._host_ok()
+        if not host_name:
+            return self._send(401, {"error": "host token required"})
+        generation = body.get("generation")
+        if generation is None:
+            generation = self.headers.get("X-Dispatch-Generation")
+        payload, code, err = self.manager.record_service_state(
+            job_id, body, host_name, generation=generation)
         return self._send(code, err if err else payload)
 
     def _artifact_upload(self, path):
@@ -1107,7 +1442,11 @@ class Handler(BaseHTTPRequestHandler):
         if length <= 0:
             return self._send(400, {"error": "empty artifact"})
         raw = self.rfile.read(length)
-        payload, code, err = self.manager.store_artifact(job_id, raw, host_name)
+        generation = parse_qs(urlsplit(self.path).query).get("generation", [None])[0]
+        if generation is None:
+            generation = self.headers.get("X-Dispatch-Generation")
+        payload, code, err = self.manager.store_artifact(
+            job_id, raw, host_name, generation=generation)
         return self._send(code, err if err else payload)
 
     def _local_artifact_upload(self, path):
@@ -1125,7 +1464,8 @@ class Handler(BaseHTTPRequestHandler):
             data = base64.b64decode(body.get("data") or "", validate=True)
         except (ValueError, TypeError, binascii.Error):
             return self._send(400, {"error": "invalid local artifact payload"})
-        payload, code, err = self.manager.store_local_artifact(job_id, data)
+        payload, code, err = self.manager.store_local_artifact(
+            job_id, data, generation=body.get("generation"))
         return self._send(code, err if err else payload)
 
 

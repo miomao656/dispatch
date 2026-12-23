@@ -18,6 +18,11 @@ def host_eligible(host, spec, running, now, staleness):
     requested = spec.get("host")
     if requested and host["name"] != requested:
         return False
+    if (int(spec.get("generation") or 1) > 1
+            and int(host.get("protocol") or 1) < 2):
+        return False
+    if spec.get("services") and host.get("backend", "native") != "docker":
+        return False
     needs = set(spec.get("needs") or [])
     labels = set(json.loads(host["labels"] or "[]"))
     if not needs.issubset(labels):
@@ -46,7 +51,10 @@ def decide(spec, hosts, running_by_host, now, staleness, workspace_root, job_id,
            busy_repos=None):
     """Return {'where': local|remote|queue, ...} for a job that has no cache hit."""
     where = spec.get("where") or "auto"
+    services = bool(spec.get("services"))
     if where == "local":
+        if services:
+            return {"where": "queue"}
         return {"where": "local"}
     requested = spec.get("host") or ""
     requested_host = next((h for h in hosts if h["name"] == requested), None)
@@ -59,6 +67,10 @@ def decide(spec, hosts, running_by_host, now, staleness, workspace_root, job_id,
         spec = {key: value for key, value in spec.items() if key != "host"}
     host = pick_host(hosts, spec, running_by_host, now, staleness, busy_repos)
     if host is None:
+        if services:
+            # Sidecars require Docker; never silently run them on a native worker
+            # or on the requester's local fallback.
+            return {"where": "queue"}
         if pinned:
             # A live pinned worker that is busy/full/incompatible keeps the
             # job queued; the user explicitly asked for that worker.

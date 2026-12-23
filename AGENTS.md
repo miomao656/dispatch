@@ -16,7 +16,7 @@ bridge, a dashboard, and an embeddable library. Read this before changing anythi
 | `dispatch/mcp.py` | MCP stdio server (`submit/status/cancel/retry/hosts`) |
 | `dispatch/web/index.html` | dashboard (no build step) |
 | `tests/` | pytest suite, coverage gate |
-| `USE-CASES.md` | the supported contract: 55 rows, each mapped to a proving test |
+| `USE-CASES.md` | the supported contract: 84 rows, each mapped to a proving test |
 | `.agents/` | rules, skills and commands for coding agents working in this repo |
 | `deploy/`, `bootstrap.sh` | per-role installation |
 

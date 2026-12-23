@@ -13,6 +13,9 @@ CREATE TABLE IF NOT EXISTS hosts (
   token TEXT NOT NULL,
   uid INTEGER NOT NULL DEFAULT 1000,
   workspace_root TEXT NOT NULL DEFAULT '',
+  backend TEXT NOT NULL DEFAULT 'docker',
+  protocol INTEGER NOT NULL DEFAULT 1,
+  running TEXT NOT NULL DEFAULT '[]',
   status TEXT NOT NULL DEFAULT 'ready',
   last_seen REAL NOT NULL DEFAULT 0
 );
@@ -25,6 +28,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   needs TEXT NOT NULL,
   env TEXT NOT NULL DEFAULT '{}',
   services TEXT NOT NULL DEFAULT '[]',
+  services_state TEXT NOT NULL DEFAULT '[]',
   requested TEXT NOT NULL,
   requested_host TEXT NOT NULL DEFAULT '',
   tree_id TEXT NOT NULL,
@@ -43,6 +47,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   exit_code INTEGER,
   duration REAL,
   attempts INTEGER NOT NULL DEFAULT 0,
+  generation INTEGER NOT NULL DEFAULT 1,
   cache_hit INTEGER NOT NULL DEFAULT 0,
   timeout_s INTEGER NOT NULL DEFAULT 600,
   client_platform TEXT NOT NULL DEFAULT '',
@@ -91,6 +96,20 @@ class Store:
                 self._db.execute(
                     "ALTER TABLE hosts ADD COLUMN workspace_root TEXT NOT NULL DEFAULT ''")
                 self._db.commit()
+            if "backend" not in cols:
+                self._db.execute(
+                    "ALTER TABLE hosts ADD COLUMN backend TEXT NOT NULL DEFAULT 'native'")
+                # The ALTER default is atomic: legacy rows never pass through a
+                # transient docker state if the process crashes here.
+                self._db.commit()
+            if "protocol" not in cols:
+                self._db.execute(
+                    "ALTER TABLE hosts ADD COLUMN protocol INTEGER NOT NULL DEFAULT 1")
+                self._db.commit()
+            if "running" not in cols:
+                self._db.execute(
+                    "ALTER TABLE hosts ADD COLUMN running TEXT NOT NULL DEFAULT '[]'")
+                self._db.commit()
             job_cols = {row[1] for row in self._db.execute("PRAGMA table_info(jobs)")}
             if "ssh_host" not in job_cols:
                 self._db.execute(
@@ -122,6 +141,8 @@ class Store:
                 ("memory_mb", "INTEGER"),
                 ("env", "TEXT NOT NULL DEFAULT '{}'"),
                 ("services", "TEXT NOT NULL DEFAULT '[]'"),
+                ("services_state", "TEXT NOT NULL DEFAULT '[]'"),
+                ("generation", "INTEGER NOT NULL DEFAULT 1"),
                 ("synced_at", "REAL"),
                 ("started_at", "REAL"),
                 ("finished_at", "REAL"),
@@ -146,14 +167,16 @@ class Store:
 
     # -- hosts ---------------------------------------------------------
     def add_host(self, name, labels, slots, token, uid=1000, workspace_root="",
-                 ssh_host=""):
+                 ssh_host="", backend="docker"):
+        if backend not in ("docker", "native"):
+            raise ValueError("backend must be docker or native")
         labels_json = json.dumps(sorted(set(labels)))
         try:
             self._write(
-                "INSERT INTO hosts(name, ssh_host, labels, slots, token, uid, workspace_root) "
-                "VALUES(?,?,?,?,?,?,?)",
+                "INSERT INTO hosts(name, ssh_host, labels, slots, token, uid, workspace_root, backend) "
+                "VALUES(?,?,?,?,?,?,?,?)",
                 (name, ssh_host or name, labels_json, int(slots), token, int(uid),
-                 workspace_root or ""))
+                 workspace_root or "", backend))
         except sqlite3.IntegrityError:
             raise ValueError("host %r already exists" % name)
         return self.get_host(name)
@@ -193,12 +216,25 @@ class Store:
         self._write("UPDATE hosts SET status=? WHERE name=?", (status, name))
         return self.get_host(name)
 
-    def touch_host(self, name, now, workspace_root=None):
+    def touch_host(self, name, now, workspace_root=None, backend=None, protocol=None,
+                   running=None):
+        if backend is not None and backend not in ("docker", "native"):
+            raise ValueError("backend must be docker or native")
+        if protocol is not None and (isinstance(protocol, bool)
+                                     or not isinstance(protocol, int)):
+            raise ValueError("protocol must be an integer")
+        fields = {"last_seen": now}
         if workspace_root:
-            self._write("UPDATE hosts SET last_seen=?, workspace_root=? WHERE name=?",
-                        (now, workspace_root, name))
-        else:
-            self._write("UPDATE hosts SET last_seen=? WHERE name=?", (now, name))
+            fields["workspace_root"] = workspace_root
+        if backend is not None:
+            fields["backend"] = backend
+        if protocol is not None:
+            fields["protocol"] = protocol
+        if running is not None:
+            fields["running"] = json.dumps(sorted(set(running)))
+        sets = ",".join("%s=?" % key for key in fields)
+        self._write("UPDATE hosts SET %s WHERE name=?" % sets,
+                    list(fields.values()) + [name])
 
     # -- jobs ----------------------------------------------------------
     def create_job(self, job):
@@ -207,6 +243,7 @@ class Store:
         defaults = {"needs": "[]", "requested": "auto", "requested_host": "", "repo_path": "",
                     "tree_id": "", "caches": "[]", "artifact_patterns": "[]",
                     "env": "{}", "services": "[]",
+                    "services_state": "[]", "generation": 1,
                     "artifacts": "[]", "test_summary": None, "idempotency_key": "",
                     "cpus": None, "memory_mb": None,
                     "state": "queued", "cancel_ack": 1, "host": None, "ssh_host": "",
@@ -219,6 +256,7 @@ class Store:
         for key, value in defaults.items():
             job.setdefault(key, value)
         cols = ("id", "repo", "repo_path", "cmd", "image", "needs", "env", "services",
+                "services_state", "generation",
                 "requested", "requested_host",
                 "tree_id", "caches", "artifact_patterns", "artifacts", "test_summary",
                 "idempotency_key", "cpus", "memory_mb",
@@ -244,7 +282,7 @@ class Store:
         allowed = {"state", "host", "ssh_host", "workspace", "exit_code", "duration",
                    "attempts", "cache_hit", "lease_until", "logs", "error", "updated",
                    "tree_id", "artifacts", "test_summary", "idempotency_key", "synced_at",
-                   "started_at", "finished_at", "cancel_ack"}
+                   "started_at", "finished_at", "cancel_ack", "generation", "services_state"}
         bad = set(fields) - allowed
         if bad:
             raise ValueError("cannot update %s" % sorted(bad))
@@ -264,12 +302,15 @@ class Store:
         return rows[0] if rows else None
 
     def find_cache(self, tree_id, cmd_json, image, needs_json, now, ttl, repo,
-                   env_json="{}", services_json="[]"):
+                   env_json="{}", services_json="[]", caches_json="[]", cpus=None,
+                   memory_mb=None):
         rows = self._read(
             "SELECT * FROM jobs WHERE repo=? AND tree_id=? AND cmd=? AND image=? "
-            "AND needs=? AND env=? AND services=? "
+            "AND needs=? AND env=? AND services=? AND caches=? "
+            "AND cpus IS ? AND memory_mb IS ? "
             "AND exit_code=0 AND state='done' AND updated >= ? ORDER BY updated DESC LIMIT 1",
-            (repo, tree_id, cmd_json, image, needs_json, env_json, services_json, now - ttl))
+            (repo, tree_id, cmd_json, image, needs_json, env_json, services_json,
+             caches_json, cpus, memory_mb, now - ttl))
         return rows[0] if rows else None
 
     def claim_ready(self, job_id, host, now, ttl):
@@ -293,7 +334,7 @@ class Store:
         allowed = {"state", "host", "ssh_host", "workspace", "exit_code", "duration",
                    "attempts", "cache_hit", "lease_until", "logs", "error", "updated",
                    "tree_id", "artifacts", "test_summary", "idempotency_key", "synced_at",
-                   "started_at", "finished_at", "cancel_ack"}
+                   "started_at", "finished_at", "cancel_ack", "generation", "services_state"}
         bad = set(fields) - allowed
         if bad:
             raise ValueError("cannot update %s" % sorted(bad))
@@ -313,6 +354,7 @@ class Store:
         """Atomically requeue a terminal job only while it is acknowledged."""
         cur = self._write(
             "UPDATE jobs SET state='queued', exit_code=NULL, duration=NULL, attempts=0, "
+            "generation=generation+1, services_state='[]', "
             "cache_hit=0, logs='', error=NULL, lease_until=0, host=NULL, ssh_host='', "
             "workspace=NULL, updated=?, artifacts='[]', test_summary=NULL, "
             "idempotency_key='', synced_at=NULL, started_at=NULL, finished_at=NULL, "

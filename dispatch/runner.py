@@ -149,14 +149,23 @@ def _release_local_slot(handle):
         pass
 
 
-def _local_artifact_log(http, job_id, repo, artifacts):
+def _post_local_result(http, job, result):
+    body = dict(result)
+    body["generation"] = job.get("generation") or 1
+    return http("POST", "/v1/jobs/%s/local-result" % job["id"], body)
+
+
+def _local_artifact_log(http, job_id, repo, artifacts, generation=None):
     if not artifacts:
         return ""
     try:
         bundle = collect_artifacts(repo, artifacts)
         if bundle:
+            body = {"data": base64.b64encode(bundle).decode("ascii")}
+            if generation is not None:
+                body["generation"] = generation
             http("POST", "/v1/jobs/%s/local-artifact" % job_id,
-                 {"data": base64.b64encode(bundle).decode("ascii")})
+                 body)
     except Exception as exc:
         return "agent: local artifact failed: %s\n" % exc
     return ""
@@ -224,14 +233,14 @@ def run_job(http, repo, cmd, image, needs=(), where="auto", caches=(), timeout=6
             if env and local_runner is not None:
                 result = {"exit": 125, "duration": round(clock() - started, 2),
                           "logs": "agent error: custom local_runner does not support env\n"}
-                http("POST", "/v1/jobs/%s/local-result" % job["id"], result)
+                _post_local_result(http, job, result)
                 final = http("GET", "/v1/jobs/" + job["id"])[1]
                 final["_placement"] = "local"
                 return final, status
             if services:
                 result = {"exit": 125, "duration": round(clock() - started, 2),
                           "logs": "agent error: services require the docker backend\n"}
-                http("POST", "/v1/jobs/%s/local-result" % job["id"], result)
+                _post_local_result(http, job, result)
                 final = http("GET", "/v1/jobs/" + job["id"])[1]
                 final["_placement"] = "local"
                 return final, status
@@ -244,7 +253,7 @@ def run_job(http, repo, cmd, image, needs=(), where="auto", caches=(), timeout=6
                             "exit": 124, "duration": round(clock() - started, 2),
                             "logs": "agent: local fallback busy for %ss\n" % timeout,
                         }
-                        http("POST", "/v1/jobs/%s/local-result" % job["id"], result)
+                        _post_local_result(http, job, result)
                         final = http("GET", "/v1/jobs/" + job["id"])[1]
                         final["_placement"] = "local"
                         return final, status
@@ -261,8 +270,9 @@ def run_job(http, repo, cmd, image, needs=(), where="auto", caches=(), timeout=6
                           "logs": "agent: local job timed out after %ss\n" % timeout}
             finally:
                 _release_local_slot(slot)
-            result["logs"] += _local_artifact_log(http, job["id"], repo, artifacts)
-            http("POST", "/v1/jobs/%s/local-result" % job["id"], result)
+            result["logs"] += _local_artifact_log(
+                http, job["id"], repo, artifacts, generation=job.get("generation") or 1)
+            _post_local_result(http, job, result)
             final = http("GET", "/v1/jobs/" + job["id"])[1]
             final["_placement"] = "local"
             return final, status

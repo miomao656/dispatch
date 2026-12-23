@@ -35,7 +35,7 @@ def test_tools_list_exposes_the_tools():
     listed = mcp.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, ok_http())
     names = [tool["name"] for tool in listed["result"]["tools"]]
     assert names == ["submit", "validate", "explain", "status", "jobs", "logs", "cancel",
-                     "retry", "hosts", "images"]
+                     "retry", "ack_cancel", "hosts", "images"]
     submit = next(t for t in listed["result"]["tools"] if t["name"] == "submit")
     assert submit["inputSchema"]["required"] == ["repo_path"]
     assert "wait" in submit["inputSchema"]["properties"]
@@ -68,6 +68,8 @@ def test_tools_call_routes_to_api():
     assert record[-1][:2] == ("DELETE", "/v1/jobs/bld-1")
     mcp.call_tool("retry", {"job_id": "bld-1"}, http)
     assert record[-1][:2] == ("POST", "/v1/jobs/bld-1/retry")
+    mcp.call_tool("ack_cancel", {"job_id": "bld-1"}, http)
+    assert record[-1][:2] == ("POST", "/v1/jobs/bld-1/ack-cancel")
     hosts = mcp.call_tool("hosts", {}, http)
     assert "worker-c" in hosts["content"][0]["text"]
     images = mcp.call_tool("images", {}, http)
@@ -159,7 +161,7 @@ def test_resource_and_prompt_listing_is_empty_but_valid():
 def test_malformed_tool_arguments_are_invalid_params():
     for name, arguments in (("submit", {}), ("validate", {}), ("explain", {}), ("status", {}),
                             ("jobs", {"limit": 0}), ("logs", {}),
-                            ("cancel", {}), ("retry", {}), ("hosts", []),
+                            ("cancel", {}), ("retry", {}), ("ack_cancel", {}), ("hosts", []),
                             ("images", [])):
         response = mcp.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                                "params": {"name": name, "arguments": arguments}},
@@ -275,6 +277,28 @@ def test_status_returns_compact_summary_and_error_passthrough():
     out = mcp.call_tool("status", {"job_id": "bld-1"}, lambda *a: (404, {"error": "unknown job"}))
     assert json.loads(out["content"][0]["text"]) == {
         "status": 404, "job": {"error": "unknown job"}}
+
+
+def test_ack_cancel_tool_success_error_and_validation():
+    calls = []
+
+    def http(method, path, body=None):
+        calls.append((method, path, body))
+        if "missing" in path:
+            return 409, {"error": "job is not cancelled"}
+        return 200, {"id": "bld-1", "state": "cancelled", "host": "worker-c",
+                     "exit_code": None, "cache_hit": False}
+
+    out = mcp.call_tool("ack_cancel", {"job_id": "bld-1"}, http)
+    payload = json.loads(out["content"][0]["text"])
+    assert payload["status"] == 200 and payload["job"]["id"] == "bld-1"
+    assert payload["job"]["placement"] == "worker-c" and "isError" not in out
+    assert calls[-1] == ("POST", "/v1/jobs/bld-1/ack-cancel", {})
+    error = mcp.call_tool("ack_cancel", {"job_id": "missing"}, http)
+    assert error.get("isError") is True
+    assert json.loads(error["content"][0]["text"])["status"] == 409
+    with pytest.raises(ValueError, match="job_id is required"):
+        mcp.call_tool("ack_cancel", {}, http)
 
 
 def test_invalid_request_and_internal_errors_keep_bridge_alive():

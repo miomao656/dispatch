@@ -1,3 +1,4 @@
+import json
 import sqlite3
 
 import pytest
@@ -22,6 +23,7 @@ def test_add_and_get_host(store):
     assert host["name"] == "worker-c"
     assert host["ssh_host"] == "user@worker-c.tail.example"
     assert host["slots"] == 2
+    assert host["protocol"] == 1 and json.loads(host["running"]) == []
     assert store.get_host("worker-c")["token"] == "tok"
     assert store.get_host("nope") is None
     assert [h["name"] for h in store.list_hosts()] == ["worker-c"]
@@ -57,6 +59,19 @@ def test_touch_host_updates_last_seen(store):
     store.add_host("worker-c", ["linux"], 1, "tok")
     store.touch_host("worker-c", 123.0)
     assert store.get_host("worker-c")["last_seen"] == 123.0
+    store.touch_host("worker-c", 124.0, backend="native", protocol=2,
+                     running=["bld-2", "bld-1", "bld-2"])
+    host = store.get_host("worker-c")
+    assert host["backend"] == "native" and host["protocol"] == 2
+    assert json.loads(host["running"]) == ["bld-1", "bld-2"]
+    with pytest.raises(ValueError):
+        store.touch_host("worker-c", 125.0, backend="invalid")
+    with pytest.raises(ValueError):
+        store.touch_host("worker-c", 125.0, protocol=True)
+    with pytest.raises(ValueError):
+        store.touch_host("worker-c", 125.0, protocol="2")
+    with pytest.raises(ValueError):
+        store.add_host("bad-backend", ["linux"], 1, "tok", backend="invalid")
 
 
 def test_job_crud_and_running_count(store):
@@ -113,6 +128,40 @@ def test_find_cache_isolates_env_and_services(store):
                             env_json='{"A": "2"}') is None
 
 
+def test_find_cache_isolates_caches_cpus_and_memory(store):
+    common = {"tree_id": "t1", "cmd": '["pytest"]', "image": "img",
+              "needs": '["linux"]', "state": "done", "exit_code": 0, "updated": 100.0}
+    store.create_job(make_job(job_id="default", **common))
+    store.create_job(make_job(
+        job_id="resources", caches='[{"key": "k", "path": "p"}]',
+        cpus=2.0, memory_mb=256, **common))
+    store.create_job(make_job(
+        job_id="other-cache", caches='[{"key": "other", "path": "p"}]',
+        cpus=2.0, memory_mb=256, **common))
+    args = ("t1", '["pytest"]', "img", '["linux"]')
+    assert store.find_cache(*args, now=150, ttl=100, repo="r")["id"] == "default"
+    caches = '[{"key": "k", "path": "p"}]'
+    assert store.find_cache(*args, now=150, ttl=100, repo="r", caches_json=caches,
+                            cpus=2.0, memory_mb=256)["id"] == "resources"
+    assert store.find_cache(*args, now=150, ttl=100, repo="r", caches_json=caches,
+                            cpus=1.0, memory_mb=256) is None
+    assert store.find_cache(*args, now=150, ttl=100, repo="r", caches_json=caches,
+                            cpus=2.0, memory_mb=128) is None
+    assert store.find_cache(*args, now=150, ttl=100, repo="r", caches_json="[]",
+                            cpus=2.0, memory_mb=256) is None
+
+
+def test_requeue_increments_generation_and_resets_service_state(store):
+    store.create_job(make_job(state="done", generation=1,
+                              services_state='[{"name": "db", "state": "ready"}]',
+                              artifacts='[{"size": 3}]', test_summary='{"tests": 1}'))
+    updated = store.requeue_job("bld-1", "done", 20.0)
+    assert updated["generation"] == 2
+    assert updated["services_state"] == "[]"
+    assert updated["artifacts"] == "[]" and updated["test_summary"] is None
+    assert updated["attempts"] == 0
+
+
 def test_memory_store_works():
     mem = Store(":memory:")
     mem.create_job(make_job())
@@ -159,6 +208,36 @@ def test_host_workspace_root_and_migration(tmp_path):
     host = migrated.add_host("worker-c", ["linux"], 1, "tok", 1000, "/home/worker/dispatch/ws")
     assert host["workspace_root"] == "/home/worker/dispatch/ws"
     assert host["ssh_host"] == "worker-c"
+    assert host["backend"] == "docker"
+    migrated.close()
+
+
+def test_legacy_hosts_require_explicit_docker_advertisement(tmp_path):
+    import time
+    from dispatch import scheduler
+
+    path = str(tmp_path / "legacy-backend.db")
+    raw = sqlite3.connect(path)
+    raw.execute("""CREATE TABLE hosts (
+        name TEXT PRIMARY KEY, labels TEXT NOT NULL, slots INTEGER NOT NULL,
+        token TEXT NOT NULL, uid INTEGER NOT NULL DEFAULT 1000,
+        status TEXT NOT NULL DEFAULT 'ready', last_seen REAL NOT NULL DEFAULT 0)""")
+    raw.execute("INSERT INTO hosts(name, labels, slots, token, last_seen) VALUES(?,?,?,?,?)",
+                ("legacy", '["linux"]', 1, "token", time.time()))
+    raw.commit()
+    raw.close()
+    migrated = Store(path)
+    host = migrated.get_host("legacy")
+    assert host["backend"] == "native"
+    assert host["protocol"] == 1 and json.loads(host["running"]) == []
+    columns = {row[1]: row for row in migrated._db.execute("PRAGMA table_info(hosts)")}
+    assert columns["backend"][4] == "'native'"
+    assert columns["protocol"][4] == "1"
+    assert columns["running"][4] == "'[]'"
+    assert not scheduler.host_eligible(host, {"services": True}, 0, time.time(), 30)
+    migrated.touch_host("legacy", time.time(), backend="docker")
+    assert scheduler.host_eligible(migrated.get_host("legacy"),
+                                   {"services": True}, 0, time.time(), 30)
     migrated.close()
 
 
@@ -181,6 +260,7 @@ def test_old_jobs_table_gets_requested_host_migration(tmp_path):
                                "created": 1, "updated": 1})
     assert job["requested_host"] == ""
     assert job["env"] == "{}" and job["services"] == "[]"
+    assert job["generation"] == 1 and job["services_state"] == "[]"
     assert job["cancel_ack"] == 1
     migrated.close()
 
