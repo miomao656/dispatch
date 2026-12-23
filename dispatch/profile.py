@@ -5,8 +5,10 @@ The TOML profile is a deliberately small flat subset parsed with the standard
 library (no runtime dependencies on Python 3.9+).  The JSON plan supports the
 same fields with schema=2.  Unknown keys and malformed values are rejected.
 """
+import copy
 import json
 import os
+import re
 import shlex
 
 DEFAULT_IMAGES = {
@@ -44,11 +46,112 @@ ADAPTERS = {
 
 _PROFILE_KEYS = {"schema", "adapter", "image", "cmd", "cache", "setup", "workdir",
                  "where", "timeout_s", "cpus", "memory_mb", "artifacts", "needs",
-                 "host", "test_summary"}
+                 "host", "test_summary", "env", "services"}
+
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SERVICE_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
+_SERVICE_IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@-]*$")
+_SERVICE_KEYS = {"name", "image", "env", "ready"}
 
 
 class ProfileError(ValueError):
     """Invalid or missing dispatch profile/configuration."""
+
+
+def clean_env(value):
+    """Return a validated environment mapping or raise a clear profile error."""
+    if not isinstance(value, dict):
+        raise ProfileError("dispatch profile: env must be a JSON object")
+    if len(value) > 64:
+        raise ProfileError("dispatch profile: env must contain at most 64 entries")
+    cleaned = {}
+    for key, item in value.items():
+        if not isinstance(key, str) or not _ENV_NAME_RE.fullmatch(key):
+            raise ProfileError("dispatch profile: invalid env var name %r" % (key,))
+        if not isinstance(item, str) or "\x00" in item:
+            raise ProfileError("dispatch profile: env %s must be a string without NUL" % key)
+        if len(item) > 8192:
+            raise ProfileError("dispatch profile: env %s exceeds 8192 characters" % key)
+        cleaned[key] = item
+    return cleaned
+
+
+def clean_services(value):
+    """Validate and normalize sidecar service declarations."""
+    if not isinstance(value, list):
+        raise ProfileError("dispatch profile: services must be a JSON array")
+    if len(value) > 8:
+        raise ProfileError("dispatch profile: services must contain at most 8 entries")
+    cleaned = []
+    names = set()
+    for index, service in enumerate(value):
+        if not isinstance(service, dict):
+            raise ProfileError("dispatch profile: services[%d] must be an object" % index)
+        unknown = set(service) - _SERVICE_KEYS
+        if unknown:
+            raise ProfileError(
+                "dispatch profile: services[%d] has unknown service key(s): %s"
+                % (index, ", ".join(sorted(str(key) for key in unknown))))
+        missing = {"name", "image", "ready"} - set(service)
+        if missing:
+            raise ProfileError(
+                "dispatch profile: services[%d] missing required key(s): %s"
+                % (index, ", ".join(sorted(missing))))
+        name = service["name"]
+        if not isinstance(name, str) or not _SERVICE_NAME_RE.fullmatch(name):
+            raise ProfileError(
+                "dispatch profile: services[%d] name must be a DNS-safe alias" % index)
+        if name in names:
+            raise ProfileError("dispatch profile: duplicate service name %s" % name)
+        image = service["image"]
+        if not isinstance(image, str):
+            raise ProfileError("dispatch profile: services[%d] image must be a string" % index)
+        image = image.strip()
+        if not image or not _SERVICE_IMAGE_RE.fullmatch(image):
+            raise ProfileError("dispatch profile: services[%d] has an unsafe image" % index)
+        try:
+            service_env = clean_env(service.get("env", {}))
+        except ProfileError as exc:
+            raise ProfileError("dispatch profile: services[%d] %s" % (index, exc)) from None
+        ready = service["ready"]
+        if isinstance(ready, str):
+            if not ready.strip():
+                raise ProfileError(
+                    "dispatch profile: services[%d] ready must not be empty" % index)
+            if "\x00" in ready:
+                raise ProfileError("dispatch profile: services[%d] ready contains NUL" % index)
+            if len(ready) > 4096:
+                raise ProfileError("dispatch profile: services[%d] ready exceeds 4096 characters" % index)
+        elif isinstance(ready, list):
+            if not ready or not all(
+                    isinstance(part, str) and part.strip() for part in ready):
+                raise ProfileError(
+                    "dispatch profile: services[%d] ready must be a non-empty list of "
+                    "non-empty strings" % index)
+            if any("\x00" in part for part in ready):
+                raise ProfileError("dispatch profile: services[%d] ready contains NUL" % index)
+            ready = list(ready)
+            if len(" ".join(ready)) > 4096:
+                raise ProfileError("dispatch profile: services[%d] ready exceeds 4096 characters" % index)
+        else:
+            raise ProfileError(
+                "dispatch profile: services[%d] ready must be a non-empty string or "
+                "a non-empty list of non-empty strings" % index)
+        cleaned.append({"name": name, "image": image, "env": service_env, "ready": ready})
+        names.add(name)
+    return cleaned
+
+
+def redact_plan(plan):
+    """Return a deep copy suitable for explain output without env values."""
+    redacted = copy.deepcopy(plan)
+    if "env" in redacted:
+        redacted["env"] = {key: "<redacted>" for key in redacted["env"]}
+    if "services" in redacted:
+        for service in redacted["services"]:
+            if "env" in service:
+                service["env"] = {key: "<redacted>" for key in service["env"]}
+    return redacted
 
 
 def _strip_comment(line):
@@ -73,7 +176,7 @@ def _parse_value(raw, key):
     if not value:
         raise ProfileError("dispatch profile: %s has no value" % key)
     try:
-        if value.startswith("["):
+        if value.startswith(("[", "{")):
             parsed = json.loads(value)
         elif value.startswith('"'):
             parsed = json.loads(value)
@@ -90,6 +193,10 @@ def _check(key, value):
     if key in ("image", "adapter", "where", "host", "workdir", "test_summary"):
         if not isinstance(value, str) or not value:
             raise ProfileError("dispatch profile: %s must be a non-empty string" % key)
+    elif key == "env":
+        return clean_env(value)
+    elif key == "services":
+        return clean_services(value)
     elif key in ("cmd", "cache", "artifacts", "needs", "setup"):
         if not isinstance(value, list) or not all(isinstance(item, str) and item for item in value):
             raise ProfileError("dispatch profile: %s must be an array of non-empty strings" % key)
@@ -144,7 +251,7 @@ def _load_build_plan(repo):
     for key, value in plan.items():
         if key not in _PROFILE_KEYS:
             raise ProfileError("build plan: unknown key %s" % key)
-        _check(key, value)
+        plan[key] = _check(key, value)
     return plan
 
 
@@ -219,7 +326,8 @@ def _effective_cmd(cmd, setup, workdir):
 
 def resolve(repo, *, cmd=None, image=None, where=None, host=None, timeout_s=None,
             caches=None, artifacts=None, needs=None, cpus=None, memory_mb=None,
-            default_where="auto", default_timeout=600, default_needs=()):
+            default_where="auto", default_timeout=600, default_needs=(), env=None,
+            services=None):
     """Merge explicit overrides, build plan/profile, adapter, and detection.
 
     Returns runner keyword arguments plus explain metadata (`adapter`, `source`,
@@ -265,6 +373,9 @@ def resolve(repo, *, cmd=None, image=None, where=None, host=None, timeout_s=None
         raise ProfileError("workdir must stay inside the repository")
     if selected_workdir in ("", "."):
         selected_workdir = "."
+    selected_env = clean_env(env if env is not None else selected.get("env", {}))
+    selected_services = clean_services(
+        services if services is not None else selected.get("services", []))
     return {
         "cmd": _effective_cmd(selected_cmd, selected_setup, selected_workdir),
         "image": selected_image,
@@ -274,6 +385,8 @@ def resolve(repo, *, cmd=None, image=None, where=None, host=None, timeout_s=None
         "caches": selected_caches,
         "artifacts": artifacts if artifacts is not None else selected.get("artifacts", []),
         "needs": selected_needs,
+        "env": selected_env,
+        "services": selected_services,
         "cpus": cpus if cpus is not None else selected.get("cpus"),
         "memory_mb": memory_mb if memory_mb is not None else selected.get("memory_mb"),
         "adapter": adapter,

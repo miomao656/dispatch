@@ -15,6 +15,7 @@ Cleanup contract (best practice for build runners):
   hold a cache mount), and dangling (untagged) images are pruned at most once
   per `image_prune_interval` (tagged pre-pull images are never removed).
 """
+import inspect
 import json
 import os
 import signal
@@ -26,6 +27,11 @@ import urllib.request
 
 from .artifacts import MAX_ARTIFACT_BYTES, collect_artifacts
 from .runner import shell_command
+from .profile import clean_env, clean_services
+
+
+class _JobCancelled(Exception):
+    """Internal signal that a cancelled job must not start its container."""
 
 
 def sweep_workspaces(root, ttl_s, now=None, keep=()):
@@ -148,12 +154,26 @@ def _kill_process_group(proc):
             pass
 
 
-def _native_runner(cmd, cwd, on_line, timeout=None, on_proc=None):
+def _native_runner(cmd, cwd, on_line, timeout=None, on_proc=None, env=None,
+                   cancel_event=None):
+    kwargs = {}
+    if env:
+        process_env = os.environ.copy()
+        process_env.update(env)
+        kwargs["env"] = process_env
     proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True, bufsize=1,
-                            start_new_session=True)
-    if on_proc is not None:
-        on_proc(proc)
+                            start_new_session=True, **kwargs)
+    def check_cancel():
+        if cancel_event is not None and cancel_event.is_set():
+            _kill_process_group(proc)
+            return True
+        return False
+
+    if on_proc is not None and on_proc(proc):
+        return 125
+    if check_cancel():
+        return 125
     timed_out = {"flag": False}
 
     def expire():
@@ -166,8 +186,14 @@ def _native_runner(cmd, cwd, on_line, timeout=None, on_proc=None):
     try:
         try:
             for line in proc.stdout:
+                if check_cancel():
+                    return 125
                 on_line(line)
+            if check_cancel():
+                return 125
             code = proc.wait()
+            if check_cancel():
+                return 125
         except BaseException:
             _kill_process_group(proc)
             raise
@@ -187,7 +213,7 @@ def ensure_owner(path, uid):
             pass
 
 
-def docker_cmd(lease, uid, cache_root):
+def docker_cmd(lease, uid, cache_root, network=None):
     """Build the docker invocation for a lease; creates cache/workspace dirs.
 
     Container best practices: `--rm`, `--init` (PID 1 reaps zombies), no
@@ -199,6 +225,10 @@ def docker_cmd(lease, uid, cache_root):
     image = lease.get("image")
     if not isinstance(image, str) or not image or image.startswith("-"):
         raise ValueError("invalid image")
+    env = clean_env(lease["env"] if "env" in lease else {})
+    if network is not None and (
+            not isinstance(network, str) or not network or network.startswith("-")):
+        raise ValueError("invalid network")
     os.makedirs(workspace, exist_ok=True)
     ensure_owner(workspace, uid)
     cmd = ["docker", "run", "--rm", "--init", "--name", "dispatch-" + job,
@@ -206,6 +236,10 @@ def docker_cmd(lease, uid, cache_root):
            "--cap-drop", "ALL", "--user", "%d:%d" % (uid, uid),
            "--security-opt", "no-new-privileges", "--pids-limit", "2048",
            "-e", "HOME=/tmp"]
+    for key in sorted(env):
+        cmd += ["-e", key]
+    if network is not None:
+        cmd += ["--network", network]
     if lease.get("cpus"):
         cmd += ["--cpus", str(lease["cpus"])]
     if lease.get("memory_mb"):
@@ -226,12 +260,41 @@ def docker_cmd(lease, uid, cache_root):
     return cmd
 
 
+def service_cmd(lease, service, network):
+    """Build the detached Docker command for one sidecar service."""
+    service = clean_services([service])[0]
+    if not isinstance(network, str) or not network or network.startswith("-"):
+        raise ValueError("invalid network")
+    job = str(lease["job"])
+    name = service["name"]
+    cmd = ["docker", "run", "-d", "--name", "dispatch-%s-%s" % (job, name),
+           "--network", network, "--network-alias", name,
+           "--label", "dispatch.managed=1", "--label", "dispatch.job=" + job,
+           "--init", "--security-opt", "no-new-privileges", "--pids-limit", "2048"]
+    if lease.get("cpus"):
+        cmd += ["--cpus", str(lease["cpus"])]
+    if lease.get("memory_mb"):
+        memory = "%dM" % int(lease["memory_mb"])
+        cmd += ["--memory", memory, "--memory-swap", memory]
+    for key in sorted(service["env"]):
+        cmd += ["-e", key]
+    cmd.append(service["image"])
+    return cmd
+
+
 def docker_kill(name):
     """Best-effort stop and remove of a job container. `docker rm -f` is the
     fallback for a stuck/unresponsive `docker kill` (and for containers whose
-    docker client already vanished)."""
-    subprocess.run(["docker", "kill", name], capture_output=True)
-    subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+    docker client already vanished). Returns whether removal succeeded."""
+    try:
+        subprocess.run(["docker", "kill", name], capture_output=True, text=True, timeout=30)
+        out = subprocess.run(["docker", "rm", "-f", name], capture_output=True, text=True,
+                             timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    output = ((getattr(out, "stdout", "") or "") + (getattr(out, "stderr", "") or "")).lower()
+    return (getattr(out, "returncode", 1) == 0 or "no such container" in output
+            or "no such object" in output)
 
 
 def docker_ps_managed():
@@ -248,7 +311,53 @@ def docker_ps_managed():
     return [line.strip() for line in out.stdout.splitlines() if line.strip()]
 
 
-def sweep_containers(running, ps=None, remove=None):
+def _run_command(cmd, timeout=None, env=None):
+    kwargs = {}
+    if env:
+        process_env = os.environ.copy()
+        process_env.update(env)
+        kwargs["env"] = process_env
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, **kwargs)
+
+
+def docker_network_ls():
+    """List networks carrying dispatch's management label."""
+    try:
+        out = subprocess.run(
+            ["docker", "network", "ls", "--filter", "label=dispatch.managed=1",
+             "--format", "{{.Name}}"], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if out.returncode != 0:
+        return []
+    return [line.strip() for line in out.stdout.splitlines() if line.strip()]
+
+
+def docker_network_rm(name):
+    """Best-effort removal of one managed Docker network."""
+    try:
+        out = subprocess.run(["docker", "network", "rm", name],
+                             capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    output = ((getattr(out, "stdout", "") or "") +
+              (getattr(out, "stderr", "") or "")).lower()
+    return (getattr(out, "returncode", 1) == 0 or "no such network" in output
+            or "no such object" in output)
+
+
+def sweep_networks(running, lister=None, remove=None):
+    """Remove managed per-job networks except those for active jobs."""
+    lister = docker_network_ls if lister is None else lister
+    remove = docker_network_rm if remove is None else remove
+    active = {"dispatch-%s-net" % job for job in running}
+    stale = [name for name in lister() if name not in active]
+    for name in stale:
+        remove(name)
+    return stale
+
+
+def sweep_containers(running, ps=None, remove=None, keep=()):
     """Kill+remove managed containers whose job is not in `running`.
 
     Orphans appear when the agent process died mid-job or a cancel raced the
@@ -257,6 +366,7 @@ def sweep_containers(running, ps=None, remove=None):
     ps = docker_ps_managed if ps is None else ps
     remove = docker_kill if remove is None else remove
     active = set("dispatch-" + str(job) for job in running)
+    active.update(str(name) for name in keep)
     stale = [name for name in ps() if name not in active]
     for name in stale:
         remove(name)
@@ -280,10 +390,15 @@ def _container_name(cmd):
     return None
 
 
-def _docker_runner(cmd, on_line, timeout=None):
+def _docker_runner(cmd, on_line, timeout=None, env=None, cancel_event=None):
+    kwargs = {}
+    if env:
+        process_env = os.environ.copy()
+        process_env.update(env)
+        kwargs["env"] = process_env
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            text=True, bufsize=1)
-    timeout = float(timeout) if timeout and float(timeout) > 0 else None
+                            text=True, bufsize=1, **kwargs)
+    timeout = None if timeout is None else max(0.0, float(timeout))
     timed_out = {"flag": False}
 
     def stop():
@@ -302,21 +417,53 @@ def _docker_runner(cmd, on_line, timeout=None):
         timed_out["flag"] = True
         stop()
 
-    timer = threading.Timer(float(timeout), expire) if timeout else None
+    def check_cancel():
+        if cancel_event is not None and cancel_event.is_set():
+            stop()
+            return True
+        return False
+
+    if check_cancel():
+        return 125
+
+    timer = threading.Timer(timeout, expire) if timeout is not None else None
     if timer:
         timer.start()
     try:
         try:
             for line in proc.stdout:
+                if check_cancel():
+                    return 125
                 on_line(line)
+            if check_cancel():
+                return 125
             code = proc.wait()
+            if check_cancel():
+                return 125
         except BaseException:
             stop()
             raise
-        return 124 if timed_out["flag"] else code
+        return 125 if check_cancel() else (124 if timed_out["flag"] else code)
     finally:
         if timer:
             timer.cancel()
+
+
+_DEFAULT_DOCKER_RUNNER = _docker_runner
+_DEFAULT_NATIVE_RUNNER = _native_runner
+
+
+def _supports_keyword(function, name):
+    if function in (_DEFAULT_DOCKER_RUNNER, _DEFAULT_NATIVE_RUNNER):
+        return True
+    try:
+        parameters = inspect.signature(function).parameters
+    except (TypeError, ValueError):
+        return False
+    parameter = parameters.get(name)
+    if parameter is not None and parameter.kind != inspect.Parameter.POSITIONAL_ONLY:
+        return True
+    return any(item.kind == inspect.Parameter.VAR_KEYWORD for item in parameters.values())
 
 
 class Agent:
@@ -324,7 +471,9 @@ class Agent:
                  cache_root="/var/lib/dispatch/cache", workspace_root="/var/lib/dispatch/ws",
                  heartbeat=5.0, cache_max_mb=4096, workspace_ttl=1800,
                  runner=None, killer=None, ps=None, image_pruner=None,
-                 image_prune_interval=3600, sleep=time.sleep, backend="docker"):
+                 image_prune_interval=3600, sleep=time.sleep, backend="docker",
+                 command_runner=None, network_lister=None, network_remover=None,
+                 service_ready_timeout=60, clock=time.time):
         if backend not in ("docker", "native"):
             raise ValueError("backend must be docker or native")
         self.name = name
@@ -347,9 +496,21 @@ class Agent:
         self.image_prune_interval = float(image_prune_interval)
         self._last_image_prune = None
         self.sleep = sleep
+        self.clock = clock
+        self.command_runner = command_runner or _run_command
+        self.network_lister = network_lister or docker_network_ls
+        self.network_remover = network_remover or docker_network_rm
+        self.service_ready_timeout = float(service_ready_timeout)
+        self.service_poll_interval = 0.2
         self.running = set()
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self.stopped = threading.Event()
+        self._cancel_events = {}
+        self._service_containers = {}
+        self._networks = {}
+        self._pending_cleanup = set()
+        self._pending_release = set()
+        self._exited = set()
 
     # -- HTTP ----------------------------------------------------------
     def post(self, path, body, timeout=40):
@@ -396,6 +557,185 @@ class Agent:
             except Exception:
                 pass
 
+    def _command(self, cmd, timeout=30, env=None):
+        if env:
+            return self.command_runner(cmd, timeout=timeout, env=env)
+        return self.command_runner(cmd, timeout=timeout)
+
+    def _check_runner_env(self):
+        if not _supports_keyword(self.runner, "env"):
+            raise ValueError("configured runner does not support env")
+
+    def _check_runner_cancellation(self):
+        if (self.runner is not _DEFAULT_DOCKER_RUNNER
+                and not _supports_keyword(self.runner, "cancel_event")):
+            raise ValueError("configured runner does not support cancellation")
+
+    def _track_service(self, job_id, name):
+        with self._lock:
+            self._service_containers.setdefault(job_id, set()).add(name)
+
+    def _track_network(self, job_id, network):
+        with self._lock:
+            self._networks.setdefault(job_id, set()).add(network)
+
+    def _cleanup_services(self, job_id):
+        with self._lock:
+            containers = set(self._service_containers.get(job_id, ()))
+            networks = set(self._networks.get(job_id, ()))
+        succeeded_containers = set()
+        for name in sorted(containers):
+            try:
+                result = self.killer(name)
+            except Exception:
+                continue
+            if result is not False:
+                succeeded_containers.add(name)
+        succeeded_networks = set()
+        for network in sorted(networks):
+            try:
+                result = self.network_remover(network)
+            except Exception:
+                continue
+            if result is not False:
+                succeeded_networks.add(network)
+        with self._lock:
+            remaining_containers = (
+                self._service_containers.get(job_id, set()) - succeeded_containers)
+            remaining_networks = self._networks.get(job_id, set()) - succeeded_networks
+            if remaining_containers:
+                self._service_containers[job_id] = remaining_containers
+            else:
+                self._service_containers.pop(job_id, None)
+            if remaining_networks:
+                self._networks[job_id] = remaining_networks
+            else:
+                self._networks.pop(job_id, None)
+            cleaned = not remaining_containers and not remaining_networks
+            if not cleaned:
+                self._pending_cleanup.add(job_id)
+        return cleaned
+
+    def _release_job(self, job_id):
+        with self._lock:
+            if job_id not in self._exited:
+                return False
+            self.running.discard(job_id)
+            self._pending_cleanup.discard(job_id)
+            self._pending_release.discard(job_id)
+            self._exited.discard(job_id)
+            self._cancel_events.pop(job_id, None)
+            self._procs.pop(job_id, None)
+            self._service_containers.pop(job_id, None)
+            self._networks.pop(job_id, None)
+        return True
+
+    def _finish_cleanup(self, job_id):
+        with self._lock:
+            self._exited.add(job_id)
+        if self._cleanup_services(job_id):
+            return self._release_job(job_id)
+        with self._lock:
+            self._pending_release.add(job_id)
+        return False
+
+    def _retry_cleanup(self, job_id):
+        cleaned = self._cleanup_services(job_id)
+        if cleaned:
+            with self._lock:
+                self._pending_cleanup.discard(job_id)
+                should_release = (job_id in self._pending_release
+                                  and job_id in self._exited)
+            if should_release:
+                self._release_job(job_id)
+        return cleaned
+
+    @staticmethod
+    def _cancelled(event):
+        return event is not None and event.is_set()
+
+    def _wait_ready(self, job_id, service, container, event, execute_deadline=None):
+        name = service["name"]
+        deadline = self.clock() + max(0.0, self.service_ready_timeout)
+        if execute_deadline is not None:
+            deadline = min(deadline, execute_deadline)
+        interval = max(0.0, self.service_poll_interval)
+        max_attempts = (max(1, int(self.service_ready_timeout / interval) + 1)
+                        if interval else 1)
+        attempts = 0
+        last = ""
+        while True:
+            if self._cancelled(event):
+                raise _JobCancelled("job cancelled during service %s readiness" % name)
+            if execute_deadline is not None and self.clock() >= execute_deadline:
+                raise TimeoutError("job execution deadline exceeded")
+            remaining = deadline - self.clock()
+            if isinstance(service["ready"], list):
+                probe = ["docker", "exec", container] + list(service["ready"])
+            else:
+                probe = ["docker", "exec", container, "sh", "-c", service["ready"]]
+            try:
+                result = self._command(
+                    probe, timeout=max(0.1, min(5.0, remaining if remaining > 0 else 0.1)))
+            except Exception as exc:
+                if execute_deadline is not None and self.clock() >= execute_deadline:
+                    raise TimeoutError("job execution deadline exceeded") from None
+                detail = "%s; last probe output: %s" % (exc, last or "<none>")
+                raise RuntimeError("service %s readiness probe failed: %s" % (name, detail)) from None
+            attempts += 1
+            returncode = getattr(result, "returncode", 0)
+            output = "\n".join(part for part in (
+                getattr(result, "stdout", "") or "",
+                getattr(result, "stderr", "") or "") if part)
+            last = output.strip()[-500:] or "exit %s" % returncode
+            if execute_deadline is not None and self.clock() >= execute_deadline:
+                raise TimeoutError("job execution deadline exceeded")
+            if returncode == 0:
+                if self._cancelled(event):
+                    raise _JobCancelled("job cancelled during service %s readiness" % name)
+                return
+            if self._cancelled(event):
+                raise _JobCancelled("job cancelled during service %s readiness" % name)
+            if self.clock() >= deadline or attempts >= max_attempts:
+                raise RuntimeError("service %s readiness failed: %s" % (name, last))
+            self.sleep(min(interval, max(0.0, deadline - self.clock())))
+
+    def _check_execute_deadline(self, deadline):
+        if deadline is not None and self.clock() >= deadline:
+            raise TimeoutError("job execution deadline exceeded")
+
+    def _setup_command(self, cmd, deadline, env=None):
+        self._check_execute_deadline(deadline)
+        timeout = 30 if deadline is None else max(0.1, min(30, deadline - self.clock()))
+        try:
+            result = self._command(cmd, timeout=timeout, env=env)
+        except Exception:
+            self._check_execute_deadline(deadline)
+            raise
+        self._check_execute_deadline(deadline)
+        return result
+
+    def _start_services(self, lease, services, network, event, execute_deadline=None):
+        job_id = lease["job"]
+        self._track_network(job_id, network)
+        result = self._setup_command([
+            "docker", "network", "create", "--label", "dispatch.managed=1",
+            "--label", "dispatch.job=" + str(job_id), network], execute_deadline)
+        if getattr(result, "returncode", 0) != 0:
+            detail = (getattr(result, "stderr", "") or getattr(result, "stdout", "") or "").strip()
+            raise RuntimeError("could not create Docker network %s: %s" % (network, detail))
+        for service in services:
+            name = service["name"]
+            container = "dispatch-%s-%s" % (job_id, name)
+            self._track_service(job_id, container)
+            result = self._setup_command(service_cmd(lease, service, network),
+                                         execute_deadline, env=service["env"])
+            if getattr(result, "returncode", 0) != 0:
+                detail = (getattr(result, "stderr", "") or
+                          getattr(result, "stdout", "") or "").strip()
+                raise RuntimeError("service %s failed to start: %s" % (name, detail))
+            self._wait_ready(job_id, service, container, event, execute_deadline)
+
     # -- lease lifecycle -------------------------------------------------
     def heartbeat_once(self):
         with self._lock:
@@ -413,22 +753,26 @@ class Agent:
 
     def kill(self, job_id):
         """Kill a cancelled container and release its slot."""
+        with self._lock:
+            event = self._cancel_events.get(job_id)
+            if event is None:
+                event = threading.Event()
+                self._cancel_events[job_id] = event
+            event.set()
         if self.backend == "native":
             proc = self._procs.get(job_id)
             if proc is not None:
                 _kill_process_group(proc)
-            with self._lock:
-                self.running.discard(job_id)
             return
-        self.killer("dispatch-" + str(job_id))
-        with self._lock:
-            self.running.discard(job_id)
+        self._track_service(job_id, "dispatch-" + str(job_id))
+        self._cleanup_services(job_id)
 
     def start(self, lease):
         with self._lock:
             if lease["job"] in self.running or len(self.running) >= self.slots:
                 return
             self.running.add(lease["job"])
+            self._cancel_events[lease["job"]] = threading.Event()
         thread = threading.Thread(target=self._run_and_forget, args=(lease,), daemon=True)
         thread.start()
 
@@ -436,39 +780,84 @@ class Agent:
         try:
             self.execute(lease)
         finally:
-            with self._lock:
-                self.running.discard(lease["job"])
+            self._finish_cleanup(lease["job"])
 
     def execute(self, lease):
         if self.backend == "native":
             return self._execute_native(lease)
-        started = time.time()
+        started = self.clock()
         job_id = lease["job"]
+        timeout_s = lease.get("timeout_s")
+        timeout_display = 600 if timeout_s is None else timeout_s
+        deadline = started + (float(timeout_s) if timeout_s is not None else 600.0)
+        with self._lock:
+            event = self._cancel_events.get(job_id)
+            if event is None:
+                event = threading.Event()
+                self._cancel_events[job_id] = event
         root = self.workspace_root.rstrip("/")
         if not (lease.get("workspace") or "").startswith(root + "/"):
             lease = dict(lease, workspace=os.path.join(root, job_id))
         workspace = lease["workspace"]
+        buffer = []
+
+        def on_line(line):
+            buffer.append(line)
+            if len(buffer) >= 20:
+                self._send_log(job_id, "".join(buffer))
+                del buffer[:]
+
+        cmd = None
+        network = None
+        services = []
+        env = {}
         try:
-            cmd = docker_cmd(lease, self.uid, self.cache_root)
-            buffer = []
-
-            def on_line(line):
-                buffer.append(line)
-                if len(buffer) >= 20:
-                    self._send_log(job_id, "".join(buffer))
-                    del buffer[:]
-
             try:
-                exit_code = self.runner(cmd, on_line, lease.get("timeout_s"))
+                env = clean_env(lease["env"] if "env" in lease else {})
+                services = clean_services(lease["services"] if "services" in lease else [])
+                if self._cancelled(event):
+                    raise _JobCancelled("job cancelled before container start")
+                if services:
+                    network = "dispatch-%s-net" % job_id
+                    self._start_services(lease, services, network, event, deadline)
+                if network is None:
+                    cmd = docker_cmd(lease, self.uid, self.cache_root)
+                else:
+                    cmd = docker_cmd(lease, self.uid, self.cache_root, network=network)
+                if self._cancelled(event):
+                    raise _JobCancelled("job cancelled before container start")
+                runner_timeout = deadline - self.clock()
+                if runner_timeout <= 0:
+                    raise TimeoutError("job execution deadline exceeded")
+                runner_kwargs = {}
+                if env:
+                    self._check_runner_env()
+                    runner_kwargs["env"] = env
+                self._check_runner_cancellation()
+                if _supports_keyword(self.runner, "cancel_event"):
+                    runner_kwargs["cancel_event"] = event
+                self._track_service(job_id, "dispatch-" + str(job_id))
+                try:
+                    exit_code = self.runner(cmd, on_line, runner_timeout, **runner_kwargs)
+                    if self.clock() >= deadline:
+                        raise TimeoutError("job execution deadline exceeded")
+                except TimeoutError:
+                    on_line("agent: job timed out after %ss\n" % timeout_display)
+                    exit_code = 124
+                except Exception as exc:  # pragma: no cover - defensive
+                    if self.clock() >= deadline:
+                        on_line("agent: job timed out after %ss\n" % timeout_display)
+                        exit_code = 124
+                    else:
+                        on_line("agent error: %s\n" % exc)
+                        exit_code = 125
             except TimeoutError:
-                on_line("agent: job timed out after %ss\n" % lease.get("timeout_s"))
-                name = _container_name(cmd)
-                if name:
-                    self.killer(name)
+                on_line("agent: job timed out after %ss\n" % timeout_display)
                 exit_code = 124
-            except Exception as exc:  # pragma: no cover - defensive
+            except Exception as exc:
                 on_line("agent error: %s\n" % exc)
                 exit_code = 125
+            self._cleanup_services(job_id)
             if buffer:
                 self._send_log(job_id, "".join(buffer))
                 del buffer[:]
@@ -487,9 +876,13 @@ class Agent:
             remove_workspace(self.workspace_root, workspace)
             self._post_retry("/v1/attempts/%s/finish" % job_id,
                              {"exit": exit_code,
-                              "duration": round(time.time() - started, 2)})
+                              "duration": round(self.clock() - started, 2)})
             return exit_code
         finally:
+            cleaned = self._cleanup_services(job_id)
+            with self._lock:
+                if cleaned and self._cancel_events.get(job_id) is event:
+                    self._cancel_events.pop(job_id, None)
             # Fallback for a failed log/finish post (the normal path already
             # removed it above). The workspace is disposable: source is
             # re-synced per job and caches live under cache_root.
@@ -498,12 +891,16 @@ class Agent:
     def _execute_native(self, lease):
         started = time.time()
         job_id = lease["job"]
+        with self._lock:
+            event = self._cancel_events.get(job_id)
+            if event is None:
+                event = threading.Event()
+                self._cancel_events[job_id] = event
         root = self.workspace_root.rstrip("/")
         if not (lease.get("workspace") or "").startswith(root + "/"):
             lease = dict(lease, workspace=os.path.join(root, job_id))
         workspace = lease["workspace"]
         try:
-            cmd = native_cmd(lease, self.cache_root)
             buffer = []
 
             def on_line(line):
@@ -515,10 +912,28 @@ class Agent:
             def on_proc(proc):
                 with self._lock:
                     self._procs[job_id] = proc
+                    cancelled = self._cancelled(event)
+                    if cancelled:
+                        _kill_process_group(proc)
+                    return cancelled
 
             try:
+                if self._cancelled(event):
+                    raise _JobCancelled("job cancelled before native start")
+                env = clean_env(lease["env"] if "env" in lease else {})
+                services = clean_services(lease["services"] if "services" in lease else [])
+                if services:
+                    raise ValueError("services require the docker backend")
+                cmd = native_cmd(lease, self.cache_root)
+                if self._cancelled(event):
+                    raise _JobCancelled("job cancelled before native start")
+                runner_kwargs = {}
+                if env:
+                    runner_kwargs["env"] = env
+                if _supports_keyword(_native_runner, "cancel_event"):
+                    runner_kwargs["cancel_event"] = event
                 exit_code = _native_runner(cmd, workspace, on_line,
-                                           lease.get("timeout_s"), on_proc)
+                                           lease.get("timeout_s"), on_proc, **runner_kwargs)
             except Exception as exc:  # pragma: no cover - defensive
                 on_line("agent error: %s\n" % exc)
                 exit_code = 125
@@ -541,6 +956,9 @@ class Agent:
                               "duration": round(time.time() - started, 2)})
             return exit_code
         finally:
+            with self._lock:
+                if self._cancel_events.get(job_id) is event:
+                    self._cancel_events.pop(job_id, None)
             self._procs.pop(job_id, None)
             remove_workspace(self.workspace_root, workspace)
 
@@ -548,14 +966,21 @@ class Agent:
     def housekeep(self, now=None):
         now = time.time() if now is None else now
         with self._lock:
+            for job_id in list(self._pending_cleanup):
+                self._retry_cleanup(job_id)
+        with self._lock:
             running = set(self.running)
+            keep = {name for job_id, names in self._service_containers.items()
+                    if job_id in running for name in names}
         swept = sweep_workspaces(self.workspace_root, self.workspace_ttl,
                                  now=now, keep=running)
         if self.backend == "native":
             pruned = [] if running else prune_caches(self.cache_root, self.cache_max_mb)
             return {"swept": swept, "pruned": pruned, "containers": [],
                     "images": False}
-        containers = sweep_containers(running, ps=self.ps, remove=self.killer)
+        containers = sweep_containers(running, ps=self.ps, remove=self.killer, keep=keep)
+        networks = sweep_networks(running, lister=self.network_lister,
+                                  remove=self.network_remover)
         pruned = []
         images = False
         if not running:
@@ -565,7 +990,7 @@ class Agent:
                 images = bool(self.image_pruner())
                 self._last_image_prune = now
         return {"swept": swept, "pruned": pruned, "containers": containers,
-                "images": images}
+                "images": images, "networks": networks}
 
     def run_forever(self, max_heartbeats=None):
         count = 0

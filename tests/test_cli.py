@@ -247,6 +247,17 @@ def test_run_passes_new_job_options():
     assert spec["cpus"] == 1.5 and spec["memory_mb"] == 512
 
 
+def test_run_cli_env_flag_and_validation():
+    client = FakeClient([(202, {"id": "bld-1", "state": "done", "cache_hit": False,
+                                "exit_code": 0})])
+    assert cli.cmd_run(run_args(env=["A=one", "B=two"]), client) == 0
+    assert client.calls[0][2]["env"] == {"A": "one", "B": "two"}
+    with pytest.raises(ValueError, match="KEY=VALUE"):
+        cli.cmd_run(run_args(env=["missing"]), client)
+    with pytest.raises(ValueError):
+        cli.cmd_run(run_args(env=["BAD-NAME=value"]), client)
+
+
 def test_run_local_job_timeout_reports_124(monkeypatch):
     client = FakeClient([(202, {"id": "bld-1", "state": "local", "cache_hit": False}),
                          (200, {}),
@@ -523,3 +534,13 @@ def test_http_json_handles_empty_body(monkeypatch):
 
     monkeypatch.setattr(cli.urllib.request, "urlopen", lambda request, timeout: Response())
     assert cli.http_json("DELETE", "http://x/v1/jobs/1") == (204, {})
+
+
+def test_ack_cancel_command(capsys):
+    client = FakeClient([(200, {"state": "cancelled"})])
+    assert cli.main(["ack-cancel", "bld-1"], client=client) == 0
+    assert client.calls == [("POST", "/v1/jobs/bld-1/ack-cancel", {})]
+    assert "cancelled" in capsys.readouterr().out
+    failure = FakeClient([(409, {"error": "worker is still live"})])
+    assert cli.main(["ack-cancel", "bld-1"], client=failure) == 1
+    assert "still live" in capsys.readouterr().out

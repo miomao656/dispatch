@@ -58,6 +58,8 @@ TOOLS = [
            "idempotency_key": {"type": "string"},
            "cpus": {"type": "number"},
            "memory_mb": {"type": "integer"},
+           "env": {"type": "object", "additionalProperties": {"type": "string"}},
+           "services": {"type": "array", "items": {"type": "object"}},
            "timeout_s": {"type": "integer"},
            "host": {"type": "string"},
            "wait": {"type": "boolean", "description": "Wait for completion; default false."},
@@ -79,6 +81,8 @@ TOOLS = [
            "artifacts": {"type": "array", "items": {"type": "string"}},
            "cpus": {"type": "number"},
            "memory_mb": {"type": "integer"},
+           "env": {"type": "object", "additionalProperties": {"type": "string"}},
+           "services": {"type": "array", "items": {"type": "object"}},
            "timeout_s": {"type": "integer"},
            "host": {"type": "string"},
            "idempotency_key": {"type": "string"},
@@ -99,6 +103,8 @@ TOOLS = [
            "caches": {"type": "array", "items": {"type": "object"}},
            "artifacts": {"type": "array", "items": {"type": "string"}},
            "needs": {"type": "array", "items": {"type": "string"}},
+           "env": {"type": "object", "additionalProperties": {"type": "string"}},
+           "services": {"type": "array", "items": {"type": "object"}},
            "cpus": {"type": "number"},
            "memory_mb": {"type": "integer"}},
           ["repo_path"]),
@@ -195,12 +201,14 @@ def call_tool(name, arguments, http):
             needs=args.get("needs"),
             cpus=args.get("cpus"),
             memory_mb=args.get("memory_mb"),
+            env=args.get("env"),
+            services=args.get("services"),
             default_where="remote" if validate else "auto",
             default_timeout=1800 if validate else 600,
             default_needs=["linux"] if validate else (),
         )
         if name == "explain":
-            return _text({"plan": resolved})
+            return _text({"plan": profiles.redact_plan(resolved)})
         job, code = job_runner.run_job(
             http, repo_path,
             cmd=resolved["cmd"],
@@ -212,6 +220,8 @@ def call_tool(name, arguments, http):
             idempotency_key=args.get("idempotency_key"),
             cpus=resolved["cpus"],
             memory_mb=resolved["memory_mb"],
+            env=resolved.get("env", {}),
+            services=resolved.get("services", []),
             timeout=int(resolved["timeout"]),
             host=resolved["host"],
             blocking=wait,

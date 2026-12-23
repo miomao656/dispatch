@@ -45,10 +45,21 @@ def _wait(client, job_id, timeout, interval=0.5):
     return runner.wait_job(client, job_id, timeout, interval=interval)
 
 
+def _cli_env(entries):
+    values = {}
+    for entry in entries or []:
+        if not isinstance(entry, str) or "=" not in entry:
+            raise ValueError("--env must be KEY=VALUE")
+        key, value = entry.split("=", 1)
+        values[key] = value
+    return profile.clean_env(values)
+
+
 def cmd_run(args, client, run_job_fn=None, local_runner=None):
     """Submit through the shared runner, printing the same lines as before."""
     needs = [n for n in (args.needs or "").split(",") if n]
     caches = [dict(zip(("path", "key"), c.split("=", 1))) for c in args.cache]
+    env = _cli_env(getattr(args, "env", []))
     fn = run_job_fn or _runner_call
     spec = fn(
         client,
@@ -64,6 +75,7 @@ def cmd_run(args, client, run_job_fn=None, local_runner=None):
         idempotency_key=args.idempotency_key,
         cpus=args.cpus,
         memory_mb=args.memory_mb,
+        env=env,
         sync=sync_tree,
         wait=_wait,
         local_runner=local_runner,
@@ -106,7 +118,8 @@ def cmd_validate(args, client, run_job_fn=None):
         needs=plan["needs"], where=plan["where"], caches=plan["caches"],
         timeout=plan["timeout"], host=plan["host"], artifacts=plan["artifacts"],
         cpus=plan["cpus"], memory_mb=plan["memory_mb"], sync=sync_tree,
-        wait=_wait, tree=tree_id, blocking=args.wait)
+        wait=_wait, tree=tree_id, blocking=args.wait,
+        env=plan.get("env", {}), services=plan.get("services", []))
     if status != 202:
         print(json.dumps(job), file=sys.stderr)
         return 2
@@ -137,9 +150,11 @@ def main(argv=None, client=None):
                      help="dedupe key; a repeat submit returns the existing job")
     run.add_argument("--cpus", type=float, help="container CPU limit")
     run.add_argument("--memory-mb", type=int, help="container memory limit in MiB")
+    run.add_argument("--env", action="append", default=[], metavar="KEY=VALUE",
+                     help="job environment variable; repeatable")
     run.add_argument("cmd", nargs=argparse.REMAINDER)
 
-    for name in ("status", "logs", "cancel", "retry", "drain", "undrain",
+    for name in ("status", "logs", "cancel", "retry", "ack-cancel", "drain", "undrain",
                  "host-rotate", "host-remove"):
         sub.add_parser(name).add_argument("target")
     sub.add_parser("jobs")
@@ -179,7 +194,7 @@ def main(argv=None, client=None):
             args.repo, image=args.image, where=args.where, host=args.host,
             timeout_s=args.timeout, default_where="remote", default_timeout=1800,
             default_needs=["linux"])
-        print(json.dumps(plan, indent=2))
+        print(json.dumps(profile.redact_plan(plan), indent=2))
         return 0
     if args.command == "validate":
         return cmd_validate(args, http)
@@ -202,6 +217,10 @@ def main(argv=None, client=None):
         return 0 if code == 200 else 1
     if args.command == "retry":
         code, data = http("POST", "/v1/jobs/%s/retry" % args.target, {})
+        print(code, data.get("state") or data)
+        return 0 if code == 200 else 1
+    if args.command == "ack-cancel":
+        code, data = http("POST", "/v1/jobs/%s/ack-cancel" % args.target, {})
         print(code, data.get("state") or data)
         return 0 if code == 200 else 1
     if args.command in ("drain", "undrain"):

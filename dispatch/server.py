@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from . import __version__, scheduler
 from .artifacts import parse_bundle
+from .profile import ProfileError, clean_env, clean_services
 from .store import TERMINAL, Store
 
 DEFAULTS = {
@@ -145,6 +146,11 @@ class Manager:
         repo = repo.strip()
         if not isinstance(cmd, list) or not cmd or not all(isinstance(x, str) for x in cmd):
             return None, 400, {"error": "cmd must be a non-empty list of strings"}
+        try:
+            env = clean_env(spec["env"] if "env" in spec else {})
+            services = clean_services(spec["services"] if "services" in spec else [])
+        except ProfileError as exc:
+            return None, 400, {"error": str(exc)}
         needs = spec.get("needs") or []
         if not isinstance(needs, list) or not all(isinstance(x, str) for x in needs):
             return None, 400, {"error": "needs must be a list of strings"}
@@ -209,17 +215,20 @@ class Manager:
         job_id = "bld-" + secrets.token_hex(8)
         cmd_json = json.dumps(cmd)
         needs_json = json.dumps(sorted(needs))
+        env_json = json.dumps(env, sort_keys=True)
+        services_json = json.dumps(services, sort_keys=True)
         if idem:
             existing = self.store.find_idempotent(idem)
             if existing:
                 return existing, 202, None
         cached = (None if artifacts else self.store.find_cache(
             spec.get("tree_id", ""), cmd_json, image, needs_json, now,
-            self.cfg["cache_ttl"], repo))
+            self.cfg["cache_ttl"], repo, env_json, services_json))
         base = {
             "id": job_id, "repo": repo, "repo_path": repo_path,
             "cmd": cmd_json, "image": image,
             "needs": needs_json,
+            "env": env_json, "services": services_json,
             "requested": where,
             "requested_host": requested_host,
             "tree_id": spec.get("tree_id") or "",
@@ -350,8 +359,10 @@ class Manager:
             return None, 409, {
                 "error": "local job runs on the requester; cancel it there"}
         now = time.time()
+        cancel_ack = 0 if job["state"] == "running" else 1
         return self.store.update_job(job_id, state="cancelled", lease_until=0,
-                                     updated=now, finished_at=now), 200, None
+                                     cancel_ack=cancel_ack, updated=now,
+                                     finished_at=now), 200, None
 
     def retry(self, job_id):
         job = self.store.get_job(job_id)
@@ -359,13 +370,37 @@ class Manager:
             return None, 404, {"error": "unknown job"}
         if job["state"] not in TERMINAL:
             return None, 409, {"error": "job is still %s" % job["state"]}
-        self._remove_artifact(job["id"])
-        fields = {"state": "queued", "exit_code": None, "duration": None, "attempts": 0,
-                  "cache_hit": 0, "logs": "", "error": None, "lease_until": 0,
-                  "host": None, "ssh_host": "", "workspace": None, "updated": time.time(),
-                  "artifacts": "[]", "test_summary": None, "idempotency_key": "",
-                  "synced_at": None, "started_at": None, "finished_at": None}
-        return self.store.update_job(job_id, **fields), 200, None
+        now = time.time()
+        if job["state"] == "cancelled" and job.get("cancel_ack", 1) != 1:
+            return None, 409, {
+                "error": "worker is still stopping the cancelled job; retry shortly"}
+        updated = self.store.requeue_job(job_id, job["state"], now)
+        if updated is None:
+            return None, 409, {"error": "job state changed; refresh and retry"}
+        return updated, 200, None
+
+    def ack_cancel(self, job_id):
+        job = self.store.get_job(job_id)
+        if not job:
+            return None, 404, {"error": "unknown job"}
+        if job["state"] != "cancelled":
+            return None, 409, {"error": "job is not cancelled"}
+        now = time.time()
+        updated = self.store.ack_cancel(job_id, now, now - self.cfg["staleness"])
+        if updated is not None:
+            return updated, 200, None
+        current = self.store.get_job(job_id)
+        if not current:
+            return None, 404, {"error": "unknown job"}
+        if current["state"] != "cancelled":
+            return None, 409, {"error": "job is not cancelled"}
+        if current.get("cancel_ack", 1) == 1:
+            return current, 200, None
+        host = self.store.get_host(current.get("host") or "")
+        if host and scheduler.host_fresh(host, time.time(), self.cfg["staleness"]):
+            return None, 409, {
+                "error": "worker is still live; refusing admin cancel acknowledgement"}
+        return None, 409, {"error": "job state changed; refresh and retry"}
 
     # -- hosts ---------------------------------------------------------
     def add_host(self, body):
@@ -509,6 +544,7 @@ class Manager:
         running = body.get("running") or []
         if not isinstance(running, list) or not all(isinstance(x, str) for x in running):
             return None, 400, {"error": "running must be a list of job ids"}
+        running_set = set(running)
         workspace_root = body.get("workspace_root")
         if workspace_root is not None and not isinstance(workspace_root, str):
             return None, 400, {"error": "workspace_root must be a string"}
@@ -521,9 +557,14 @@ class Manager:
             if not job or job["host"] != host_name:
                 continue
             if job["state"] == "cancelled":
-                cancels.append(job_id)
+                if job.get("cancel_ack", 1) != 1:
+                    cancels.append(job_id)
             elif job["state"] == "running":
                 self.store.update_job(job_id, lease_until=now + self.cfg["lease_ttl"])
+        for job in self.store.list_jobs():
+            if (job["host"] == host_name and job["state"] == "cancelled"
+                    and job.get("cancel_ack", 1) != 1 and job["id"] not in running_set):
+                self.store.update_job(job["id"], cancel_ack=1)
         self._assign_queued(host, now)
         lease = self._lease(host, now)
         return {"lease": lease, "cancel": cancels}, 200, None
@@ -572,6 +613,8 @@ class Manager:
             return {"job": job["id"], "cmd": json.loads(job["cmd"]),
                     "image": job["image"], "workspace": job["workspace"],
                     "timeout_s": job["timeout_s"],
+                    "env": json.loads(job.get("env") or "{}"),
+                    "services": json.loads(job.get("services") or "[]"),
                     "caches": json.loads(job["caches"] or "[]"),
                     "artifact_patterns": json.loads(job["artifact_patterns"] or "[]"),
                     "cpus": job.get("cpus"), "memory_mb": job.get("memory_mb"),
@@ -994,6 +1037,11 @@ class Handler(BaseHTTPRequestHandler):
             if not self._client_ok():
                 return self._send(401, {"error": "unauthorized"})
             job, code, err = mgr.retry(path.split("/")[3])
+            return self._send(code, err if err else mgr.public(job))
+        if path.startswith("/v1/jobs/") and path.endswith("/ack-cancel"):
+            if not self._client_ok():
+                return self._send(401, {"error": "unauthorized"})
+            job, code, err = mgr.ack_cancel(path.split("/")[3])
             return self._send(code, err if err else mgr.public(job))
         if path.startswith("/v1/attempts/") and path.endswith("/log"):
             return self._attempt(path.split("/")[3], body, log=True)

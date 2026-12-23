@@ -148,6 +148,7 @@ def test_auth_branches(tmp_path):
             ("POST", "/v1/jobs/x/local-result", {}),
             ("POST", "/v1/jobs/x/local-artifact", {"data": ""}),
             ("POST", "/v1/jobs/x/retry", {}),
+            ("POST", "/v1/jobs/x/ack-cancel", {}),
             ("POST", "/v1/hosts/worker-c/drain", {}),
             ("POST", "/v1/hosts/worker-c/rotate", {}),
             ("PATCH", "/v1/hosts/worker-c", {"ssh_host": "x"}),

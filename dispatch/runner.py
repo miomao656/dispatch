@@ -103,8 +103,13 @@ def shell_command(cmd):
     return shlex.join(parts)
 
 
-def _local_shell(cmd, cwd, timeout=None):
-    return subprocess.run(["sh", "-c", shell_command(cmd)], cwd=cwd, timeout=timeout)
+def _local_shell(cmd, cwd, timeout=None, env=None):
+    kwargs = {"cwd": cwd, "timeout": timeout}
+    if env:
+        process_env = os.environ.copy()
+        process_env.update(env)
+        kwargs["env"] = process_env
+    return subprocess.run(["sh", "-c", shell_command(cmd)], **kwargs)
 
 
 _NO_LOCAL_LOCK = object()
@@ -166,7 +171,8 @@ def _client_platform():
 def run_job(http, repo, cmd, image, needs=(), where="auto", caches=(), timeout=600,
             host=None, sync=None, wait=None, local_runner=None, tree=None,
             clock=time.time, sleep=time.sleep, artifacts=(), idempotency_key=None,
-            cpus=None, memory_mb=None, blocking=True, wait_seconds=None):
+            cpus=None, memory_mb=None, blocking=True, wait_seconds=None, env=None,
+            services=None):
     """Submit, sync if needed, wait, and return (job, http_status)."""
     spec = {
         "repo": os.path.basename(repo.rstrip("/")),
@@ -189,6 +195,10 @@ def run_job(http, repo, cmd, image, needs=(), where="auto", caches=(), timeout=6
         spec["cpus"] = cpus
     if memory_mb is not None:
         spec["memory_mb"] = memory_mb
+    if env:
+        spec["env"] = dict(env)
+    if services:
+        spec["services"] = list(services)
     status, job = http("POST", "/v1/jobs", spec)
     if status != 202:
         return job, status
@@ -211,6 +221,20 @@ def run_job(http, repo, cmd, image, needs=(), where="auto", caches=(), timeout=6
         if state == "local":
             placement = "local"
             started = clock()
+            if env and local_runner is not None:
+                result = {"exit": 125, "duration": round(clock() - started, 2),
+                          "logs": "agent error: custom local_runner does not support env\n"}
+                http("POST", "/v1/jobs/%s/local-result" % job["id"], result)
+                final = http("GET", "/v1/jobs/" + job["id"])[1]
+                final["_placement"] = "local"
+                return final, status
+            if services:
+                result = {"exit": 125, "duration": round(clock() - started, 2),
+                          "logs": "agent error: services require the docker backend\n"}
+                http("POST", "/v1/jobs/%s/local-result" % job["id"], result)
+                final = http("GET", "/v1/jobs/" + job["id"])[1]
+                final["_placement"] = "local"
+                return final, status
             slot = None
             try:
                 if local_runner is None:
@@ -226,6 +250,8 @@ def run_job(http, repo, cmd, image, needs=(), where="auto", caches=(), timeout=6
                         return final, status
                 if local_runner is not None:
                     proc = local_runner(cmd, repo)
+                elif env:
+                    proc = _local_shell(cmd, repo, timeout=timeout, env=env)
                 else:
                     proc = _local_shell(cmd, repo, timeout=timeout)
                 result = {"exit": proc.returncode,

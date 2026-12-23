@@ -4,6 +4,8 @@ import time
 import urllib.error
 import urllib.request
 
+import pytest
+
 from dispatch.server import Manager, make_server
 from dispatch.store import Store
 
@@ -405,12 +407,164 @@ def test_client_auth_enforced(tmp_path):
         srv.server_close()
 
 
-def test_cancel_is_propagated_on_heartbeat(http_call, host):
+def test_cancel_is_propagated_on_heartbeat(http_call, host, manager):
     job = running_job(http_call, host)
     http_call("DELETE", "/v1/jobs/%s" % job["id"])
     _, beat = http_call("POST", "/v1/hosts/worker-c/heartbeat",
                         {"running": [job["id"]]}, hdr(host["token"]))
     assert beat["cancel"] == [job["id"]]
+    assert manager.store.get_job(job["id"])["cancel_ack"] == 0
+
+
+def test_cancel_retry_waits_for_worker_ack(http_call, host, manager):
+    job = running_job(http_call, host)
+    assert http_call("DELETE", "/v1/jobs/%s" % job["id"])[0] == 200
+    assert manager.store.get_job(job["id"])["cancel_ack"] == 0
+    code, body = http_call("POST", "/v1/jobs/%s/retry" % job["id"], {})
+    assert code == 409 and "worker is still stopping" in body["error"]
+    _, beat = http_call("POST", "/v1/hosts/worker-c/heartbeat",
+                        {"running": [job["id"]]}, hdr(host["token"]))
+    assert beat["cancel"] == [job["id"]]
+    assert manager.store.get_job(job["id"])["cancel_ack"] == 0
+    http_call("POST", "/v1/hosts/worker-c/heartbeat", {"running": []}, hdr(host["token"]))
+    assert manager.store.get_job(job["id"])["cancel_ack"] == 1
+    code, body = http_call("POST", "/v1/jobs/%s/retry" % job["id"], {})
+    assert code == 200 and body["state"] == "queued"
+    assert manager.store.get_job(job["id"])["cancel_ack"] == 1
+
+
+def test_retry_cancelled_requires_ack_for_stale_or_missing_worker(manager):
+    manager.store.add_host("worker-c", ["linux"], 1, "token", 1000, "/ws")
+    manager.store.touch_host("worker-c", time.time())
+    for job_id, host in (("stale", "worker-c"), ("missing", "ghost")):
+        manager.store.create_job({"id": job_id, "repo": "r", "cmd": "[]", "image": "i",
+                                  "state": "running", "host": host, "created": 1, "updated": 1})
+        assert manager.cancel(job_id)[1] == 200
+    manager.store.touch_host("worker-c", 1)
+    assert manager.retry("stale")[1] == 409
+    assert manager.retry("missing")[1] == 409
+    assert manager.ack_cancel("missing")[1] == 200
+    assert manager.retry("missing")[1] == 200
+
+
+def test_retry_race_does_not_clobber_changed_job(manager, monkeypatch):
+    manager.store.create_job({"id": "race", "repo": "r", "cmd": "[]", "image": "i",
+                              "state": "done", "exit_code": 0, "logs": "keep",
+                              "created": 1, "updated": 1})
+    original = manager.store.requeue_job
+
+    def racing_requeue(job_id, expected_state, now):
+        manager.store.update_job(job_id, state="running")
+        return original(job_id, expected_state, now)
+
+    monkeypatch.setattr(manager.store, "requeue_job", racing_requeue)
+    _, code, error = manager.retry("race")
+    assert code == 409 and "job state changed" in error["error"]
+    stored = manager.store.get_job("race")
+    assert stored["state"] == "running" and stored["logs"] == "keep"
+
+
+def test_ack_cancel_route_allows_operator_recovery_after_crash(http_call, host, manager):
+    job = running_job(http_call, host)
+    assert http_call("DELETE", "/v1/jobs/%s" % job["id"])[0] == 200
+    code, body = http_call("POST", "/v1/jobs/%s/ack-cancel" % job["id"], {})
+    assert code == 409 and "still live" in body["error"]
+    assert manager.store.get_job(job["id"])["cancel_ack"] == 0
+    manager.store.touch_host("worker-c", 1)
+    assert http_call("POST", "/v1/jobs/%s/retry" % job["id"], {})[0] == 409
+    code, body = http_call("POST", "/v1/jobs/%s/ack-cancel" % job["id"], {})
+    assert code == 200 and body["state"] == "cancelled"
+    assert manager.store.get_job(job["id"])["cancel_ack"] == 1
+    manager.store.touch_host("worker-c", time.time())
+    assert http_call("POST", "/v1/jobs/%s/ack-cancel" % job["id"], {})[0] == 200
+    assert http_call("POST", "/v1/jobs/%s/retry" % job["id"], {})[0] == 200
+    assert http_call("POST", "/v1/jobs/nope/ack-cancel", {})[0] == 404
+    _, other = http_call("POST", "/v1/jobs", dict(SPEC, tree_id="not-cancelled"))
+    assert http_call("POST", "/v1/jobs/%s/ack-cancel" % other["id"], {})[0] == 409
+
+
+def test_ack_cancel_state_race_is_not_clobbered(manager, monkeypatch):
+    manager.store.create_job({"id": "ack-race", "repo": "r", "cmd": "[]", "image": "i",
+                              "state": "cancelled", "host": "worker-c", "cancel_ack": 0,
+                              "created": 1, "updated": 1})
+    original = manager.store.ack_cancel
+
+    def racing_ack(job_id, now, stale_before):
+        manager.store.update_job(job_id, state="running")
+        return original(job_id, now, stale_before)
+
+    monkeypatch.setattr(manager.store, "ack_cancel", racing_ack)
+    _, code, error = manager.ack_cancel("ack-race")
+    assert code == 409 and error["error"] == "job is not cancelled"
+    assert manager.store.get_job("ack-race")["state"] == "running"
+
+
+def test_ack_cancel_race_error_branches(manager, monkeypatch):
+    for job_id in ("ack-same-state", "ack-deleted"):
+        manager.store.create_job({"id": job_id, "repo": "r", "cmd": "[]", "image": "i",
+                                  "state": "cancelled", "host": "worker-c", "cancel_ack": 0,
+                                  "created": 1, "updated": 1})
+    monkeypatch.setattr(manager.store, "ack_cancel", lambda *args: None)
+    _, code, error = manager.ack_cancel("ack-same-state")
+    assert code == 409 and error["error"] == "job state changed; refresh and retry"
+    manager.store.create_job({"id": "ack-already", "repo": "r", "cmd": "[]", "image": "i",
+                              "state": "cancelled", "host": "worker-c", "cancel_ack": 1,
+                              "created": 1, "updated": 1})
+    assert manager.ack_cancel("ack-already")[1] == 200
+
+    def delete_row(job_id, now, stale_before):
+        manager.store._write("DELETE FROM jobs WHERE id=?", (job_id,))
+        return None
+
+    monkeypatch.setattr(manager.store, "ack_cancel", delete_row)
+    assert manager.ack_cancel("ack-deleted")[1] == 404
+
+
+def test_ack_cancel_heartbeat_refresh_is_atomic(manager, monkeypatch):
+    manager.store.add_host("worker-c", ["linux"], 1, "token", 1000, "/ws")
+    manager.store.touch_host("worker-c", 1)
+    manager.store.create_job({"id": "atomic-ack", "repo": "r", "cmd": "[]", "image": "i",
+                              "state": "cancelled", "host": "worker-c", "cancel_ack": 0,
+                              "created": 1, "updated": 1})
+    original = manager.store.ack_cancel
+
+    def refreshing_ack(job_id, now, stale_before):
+        manager.store.touch_host("worker-c", now)
+        return original(job_id, now, stale_before)
+
+    monkeypatch.setattr(manager.store, "ack_cancel", refreshing_ack)
+    _, code, error = manager.ack_cancel("atomic-ack")
+    assert code == 409 and "still live" in error["error"]
+    assert manager.store.get_job("atomic-ack")["cancel_ack"] == 0
+    assert manager.retry("atomic-ack")[1] == 409
+
+
+def test_retry_race_preserves_new_attempt_artifacts(manager, monkeypatch, tmp_path):
+    import os
+
+    manager.cfg["artifact_root"] = str(tmp_path / "artifacts")
+    manager.store.create_job({"id": "artifact-race", "repo": "r", "cmd": "[]", "image": "i",
+                              "state": "done", "artifacts": '[{"size": 3}]',
+                              "created": 1, "updated": 1})
+    path = manager._artifact_path("artifact-race")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as handle:
+        handle.write(b"new-attempt")
+    original = manager.store.requeue_job
+
+    def racing_requeue(job_id, expected_state, now):
+        manager.store.update_job(job_id, state="running", artifacts='[{"size": 99}]')
+        return original(job_id, expected_state, now)
+
+    monkeypatch.setattr(manager.store, "requeue_job", racing_requeue)
+    removed = []
+    monkeypatch.setattr(manager, "_remove_artifact", removed.append)
+    _, code, _ = manager.retry("artifact-race")
+    assert code == 409 and not removed
+    with open(path, "rb") as handle:
+        assert handle.read() == b"new-attempt"
+    stored = manager.store.get_job("artifact-race")
+    assert stored["state"] == "running" and stored["artifacts"] == '[{"size": 99}]'
 
 
 def test_log_is_capped(http_call, host, manager):
@@ -597,3 +751,73 @@ def test_ready_job_waits_when_repo_busy_and_slot_free(http_call):
     http_call("POST", "/v1/attempts/%s/finish" % leased, {"exit": 0}, hdr(token))
     _, beat = http_call("POST", "/v1/hosts/mac/heartbeat", {"running": []}, hdr(token))
     assert beat["lease"]["job"] == other
+
+
+def test_env_services_validation(http_call):
+    service = {"name": "db", "image": "postgres:18", "ready": "pg_isready"}
+    for field, value in (
+            ("env", []), ("env", {"BAD-NAME": "x"}), ("env", {"A": 1}),
+            ("services", {}), ("services", [1]),
+            ("services", [dict(service, unknown=True)]),
+            ("services", [dict(service, name="Bad")]),
+            ("services", [dict(service, ready="")])):
+        code, body = http_call("POST", "/v1/jobs", dict(SPEC, **{field: value}))
+        assert code == 400 and "error" in body
+
+
+def test_env_services_lease_public_and_retry(http_call, host, manager):
+    service = {"name": "db", "image": "postgres:18", "env": {"MODE": "test"},
+               "ready": ["pg_isready"]}
+    code, job = http_call("POST", "/v1/jobs", dict(
+        SPEC, tree_id="env-services", env={"A": "one"}, services=[service]))
+    assert code == 202
+    stored = manager.store.get_job(job["id"])
+    assert json.loads(stored["env"]) == {"A": "one"}
+    assert json.loads(stored["services"])[0]["name"] == "db"
+    public = http_call("GET", "/v1/jobs/" + job["id"])[1]
+    assert "env" not in public and "services" not in public
+    http_call("POST", "/v1/jobs/%s/ready" % job["id"], {})
+    beat = http_call("POST", "/v1/hosts/worker-c/heartbeat", {"running": []},
+                     hdr(host["token"]))[1]
+    assert beat["lease"]["env"] == {"A": "one"}
+    assert beat["lease"]["services"][0]["ready"] == ["pg_isready"]
+    http_call("POST", "/v1/attempts/%s/finish" % job["id"], {"exit": 0}, hdr(host["token"]))
+    http_call("POST", "/v1/jobs/%s/retry" % job["id"], {})
+    retried = manager.store.get_job(job["id"])
+    assert json.loads(retried["env"]) == {"A": "one"}
+    assert json.loads(retried["services"])[0]["name"] == "db"
+
+
+def test_manager_cache_key_includes_env_and_services(manager):
+    now = time.time()
+    manager.store.create_job({
+        "id": "cached-env", "repo": SPEC["repo"], "cmd": json.dumps(SPEC["cmd"]),
+        "image": SPEC["image"], "needs": json.dumps(sorted(SPEC["needs"])),
+        "tree_id": SPEC["tree_id"], "env": json.dumps({"A": "one"}, sort_keys=True),
+        "services": "[]", "state": "done", "exit_code": 0, "updated": now,
+    })
+    missed, _, _ = manager.submit(dict(SPEC, env={"A": "two"}))
+    assert missed["cache_hit"] == 0
+    hit, _, _ = manager.submit(dict(SPEC, env={"A": "one"}))
+    assert hit["cache_hit"] == 1
+
+
+def test_repo_path_and_job_filter_validation(manager, http_call, monkeypatch):
+    for value in (123, "x" * 4097):
+        assert http_call("POST", "/v1/jobs", dict(SPEC, repo_path=value))[0] == 400
+    with pytest.raises(ValueError, match="limit"):
+        manager.jobs(limit=0)
+    with pytest.raises(ValueError, match="since"):
+        manager.jobs(since=True)
+    for job_id, state, host, created in (
+            ("done-job", "done", "worker-c", 1.0),
+            ("queued-job", "queued", None, 2.0)):
+        manager.store.create_job({"id": job_id, "repo": "r", "cmd": "[]", "image": "i",
+                                  "state": state, "host": host, "created": created,
+                                  "updated": created})
+    assert [job["id"] for job in manager.jobs(state="done")] == ["done-job"]
+    assert [job["id"] for job in manager.jobs(host="worker-c")] == ["done-job"]
+    assert [job["id"] for job in manager.jobs(since=1.5)] == ["queued-job"]
+    assert len(manager.jobs(limit=1)) == 1
+    monkeypatch.setattr(manager, "jobs", lambda **kwargs: [])
+    assert http_call("GET", "/v1/jobs?limit=0")[0] == 400

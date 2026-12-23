@@ -23,6 +23,8 @@ CREATE TABLE IF NOT EXISTS jobs (
   cmd TEXT NOT NULL,
   image TEXT NOT NULL,
   needs TEXT NOT NULL,
+  env TEXT NOT NULL DEFAULT '{}',
+  services TEXT NOT NULL DEFAULT '[]',
   requested TEXT NOT NULL,
   requested_host TEXT NOT NULL DEFAULT '',
   tree_id TEXT NOT NULL,
@@ -34,6 +36,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   cpus REAL,
   memory_mb INTEGER,
   state TEXT NOT NULL,
+  cancel_ack INTEGER NOT NULL DEFAULT 1,
   host TEXT,
   ssh_host TEXT NOT NULL DEFAULT '',
   workspace TEXT,
@@ -103,6 +106,13 @@ class Store:
                 self._db.execute(
                     "ALTER TABLE jobs ADD COLUMN repo_path TEXT NOT NULL DEFAULT ''")
                 self._db.commit()
+            if "cancel_ack" not in job_cols:
+                self._db.execute(
+                    "ALTER TABLE jobs ADD COLUMN cancel_ack INTEGER NOT NULL DEFAULT 1")
+                self._db.execute(
+                    "UPDATE jobs SET cancel_ack=0 "
+                    "WHERE state='cancelled' AND host IS NOT NULL")
+                job_cols.add("cancel_ack")
             for name, ddl in (
                 ("artifact_patterns", "TEXT NOT NULL DEFAULT '[]'"),
                 ("artifacts", "TEXT NOT NULL DEFAULT '[]'"),
@@ -110,6 +120,8 @@ class Store:
                 ("idempotency_key", "TEXT NOT NULL DEFAULT ''"),
                 ("cpus", "REAL"),
                 ("memory_mb", "INTEGER"),
+                ("env", "TEXT NOT NULL DEFAULT '{}'"),
+                ("services", "TEXT NOT NULL DEFAULT '[]'"),
                 ("synced_at", "REAL"),
                 ("started_at", "REAL"),
                 ("finished_at", "REAL"),
@@ -194,9 +206,10 @@ class Store:
         job = dict(job)
         defaults = {"needs": "[]", "requested": "auto", "requested_host": "", "repo_path": "",
                     "tree_id": "", "caches": "[]", "artifact_patterns": "[]",
+                    "env": "{}", "services": "[]",
                     "artifacts": "[]", "test_summary": None, "idempotency_key": "",
                     "cpus": None, "memory_mb": None,
-                    "state": "queued", "host": None, "ssh_host": "",
+                    "state": "queued", "cancel_ack": 1, "host": None, "ssh_host": "",
                     "workspace": None, "timeout_s": 600, "client_platform": "",
                     "created": now, "updated": now, "synced_at": None,
                     "started_at": None, "finished_at": None,
@@ -205,10 +218,12 @@ class Store:
                     "error": None}
         for key, value in defaults.items():
             job.setdefault(key, value)
-        cols = ("id", "repo", "repo_path", "cmd", "image", "needs", "requested", "requested_host",
+        cols = ("id", "repo", "repo_path", "cmd", "image", "needs", "env", "services",
+                "requested", "requested_host",
                 "tree_id", "caches", "artifact_patterns", "artifacts", "test_summary",
                 "idempotency_key", "cpus", "memory_mb",
-                "state", "host", "ssh_host", "workspace", "timeout_s", "client_platform", "created",
+                "state", "cancel_ack", "host", "ssh_host", "workspace", "timeout_s",
+                "client_platform", "created",
                 "updated", "synced_at", "started_at", "finished_at", "lease_until",
                 "attempts", "cache_hit", "exit_code", "duration", "logs", "error")
         values = [job.get(c) for c in cols]
@@ -229,7 +244,7 @@ class Store:
         allowed = {"state", "host", "ssh_host", "workspace", "exit_code", "duration",
                    "attempts", "cache_hit", "lease_until", "logs", "error", "updated",
                    "tree_id", "artifacts", "test_summary", "idempotency_key", "synced_at",
-                   "started_at", "finished_at"}
+                   "started_at", "finished_at", "cancel_ack"}
         bad = set(fields) - allowed
         if bad:
             raise ValueError("cannot update %s" % sorted(bad))
@@ -248,12 +263,13 @@ class Store:
         rows = self._read("SELECT * FROM jobs WHERE idempotency_key=?", (key,))
         return rows[0] if rows else None
 
-    def find_cache(self, tree_id, cmd_json, image, needs_json, now, ttl, repo):
+    def find_cache(self, tree_id, cmd_json, image, needs_json, now, ttl, repo,
+                   env_json="{}", services_json="[]"):
         rows = self._read(
             "SELECT * FROM jobs WHERE repo=? AND tree_id=? AND cmd=? AND image=? "
-            "AND needs=? "
+            "AND needs=? AND env=? AND services=? "
             "AND exit_code=0 AND state='done' AND updated >= ? ORDER BY updated DESC LIMIT 1",
-            (repo, tree_id, cmd_json, image, needs_json, now - ttl))
+            (repo, tree_id, cmd_json, image, needs_json, env_json, services_json, now - ttl))
         return rows[0] if rows else None
 
     def claim_ready(self, job_id, host, now, ttl):
@@ -277,7 +293,7 @@ class Store:
         allowed = {"state", "host", "ssh_host", "workspace", "exit_code", "duration",
                    "attempts", "cache_hit", "lease_until", "logs", "error", "updated",
                    "tree_id", "artifacts", "test_summary", "idempotency_key", "synced_at",
-                   "started_at", "finished_at"}
+                   "started_at", "finished_at", "cancel_ack"}
         bad = set(fields) - allowed
         if bad:
             raise ValueError("cannot update %s" % sorted(bad))
@@ -291,6 +307,26 @@ class Store:
         sets = ",".join("%s=?" % key for key in updates)
         cur = self._write("UPDATE jobs SET %s WHERE %s" % (sets, " AND ".join(clauses)),
                           list(updates.values()) + args)
+        return self.get_job(job_id) if cur.rowcount == 1 else None
+
+    def requeue_job(self, job_id, expected_state, now):
+        """Atomically requeue a terminal job only while it is acknowledged."""
+        cur = self._write(
+            "UPDATE jobs SET state='queued', exit_code=NULL, duration=NULL, attempts=0, "
+            "cache_hit=0, logs='', error=NULL, lease_until=0, host=NULL, ssh_host='', "
+            "workspace=NULL, updated=?, artifacts='[]', test_summary=NULL, "
+            "idempotency_key='', synced_at=NULL, started_at=NULL, finished_at=NULL, "
+            "cancel_ack=1 WHERE id=? AND state=? AND cancel_ack=1",
+            (now, job_id, expected_state))
+        return self.get_job(job_id) if cur.rowcount == 1 else None
+
+    def ack_cancel(self, job_id, now, stale_before):
+        """Atomically acknowledge a cancelled job unless its worker is live."""
+        cur = self._write(
+            "UPDATE jobs SET cancel_ack=1, updated=? WHERE id=? AND state='cancelled' "
+            "AND (cancel_ack=1 OR host IS NULL OR host='' OR NOT EXISTS ("
+            "SELECT 1 FROM hosts h WHERE h.name=jobs.host AND h.last_seen >= ?))",
+            (now, job_id, stale_before))
         return self.get_job(job_id) if cur.rowcount == 1 else None
 
     def purge_terminal(self, before):

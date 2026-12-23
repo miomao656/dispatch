@@ -39,6 +39,8 @@ def test_tools_list_exposes_the_tools():
     submit = next(t for t in listed["result"]["tools"] if t["name"] == "submit")
     assert submit["inputSchema"]["required"] == ["repo_path"]
     assert "wait" in submit["inputSchema"]["properties"]
+    assert "env" in submit["inputSchema"]["properties"]
+    assert "services" in submit["inputSchema"]["properties"]
     assert "repo" not in submit["inputSchema"]["properties"]
     validate = next(t for t in listed["result"]["tools"] if t["name"] == "validate")
     assert "idempotency_key" in validate["inputSchema"]["properties"]
@@ -53,10 +55,13 @@ def test_tools_call_routes_to_api():
     assert record[-1][:2] == ("POST", "/v1/jobs")
     mcp.call_tool("submit", {"repo_path": "/tmp/r", "cmd": ["x"], "image": "i",
                              "artifacts": ["junit.xml"], "idempotency_key": "k",
-                             "cpus": 1.5, "memory_mb": 256}, http)
+                             "cpus": 1.5, "memory_mb": 256, "env": {"A": "one"},
+                             "services": [{"name": "db", "image": "postgres:18",
+                                           "ready": "pg_isready"}]}, http)
     spec = record[-1][2]
     assert spec["artifacts"] == ["junit.xml"] and spec["idempotency_key"] == "k"
     assert spec["cpus"] == 1.5 and spec["memory_mb"] == 256
+    assert spec["env"] == {"A": "one"} and spec["services"][0]["name"] == "db"
     mcp.call_tool("status", {"job_id": "bld-1"}, http)
     assert record[-1][:2] == ("GET", "/v1/jobs/bld-1")
     mcp.call_tool("cancel", {"job_id": "bld-1"}, http)
@@ -293,13 +298,32 @@ def test_invalid_request_and_internal_errors_keep_bridge_alive():
     assert bad_params["error"]["code"] == -32602
 
 
+def test_protocol_payload_and_filter_edge_coverage():
+    http = ok_http()
+    assert mcp._job_payload({"id": "x", "_placement": "local"}) == {"id": "x"}
+    with pytest.raises(ValueError, match="since must be a number"):
+        mcp.call_tool("jobs", {"since": "bad"}, http)
+    assert mcp._validate_modern({"params": []})["code"] == -32602
+    assert mcp._validate_modern({"params": {}})["code"] == -32602
+    assert mcp._tools_call_response(1, [], http)["error"]["code"] == -32602
+    meta = {"_meta": {mcp.PROTOCOL_META: mcp.PROTOCOL, mcp.CAPS_META: {}}}
+    assert mcp.handle({"jsonrpc": "2.0", "method": "unknown", "params": meta}, http) is None
+    response = mcp.handle({"jsonrpc": "2.0", "id": 99, "method": "unknown",
+                           "params": meta}, http)
+    assert response["error"]["code"] == -32601
+    assert mcp.handle({"jsonrpc": "2.0", "id": 100, "method": "ping",
+                       "params": [1]}, http)["result"] == {}
+
+
 def test_explain_returns_plan_without_submitting(monkeypatch):
     seen = {}
     plan = {"cmd": ["cargo", "test"], "image": "engine-ci:1.100.1", "adapter": "cargo",
             "source": "dispatch.toml", "schema": 1, "setup": [], "workdir": ".",
             "test_summary": None, "where": "remote", "host": None, "timeout": 1800,
             "caches": [], "artifacts": [], "needs": ["linux"], "cpus": None,
-            "memory_mb": None}
+            "memory_mb": None, "env": {"A": "one"},
+            "services": [{"name": "db", "image": "postgres:18",
+                          "env": {"PASSWORD": "value"}, "ready": "pg_isready"}]}
 
     def resolve(repo, **kwargs):
         seen["repo"] = repo
@@ -311,5 +335,8 @@ def test_explain_returns_plan_without_submitting(monkeypatch):
     monkeypatch.setattr(mcp.profiles, "resolve", resolve)
     monkeypatch.setattr(mcp.job_runner, "run_job", no_run)
     out = mcp.call_tool("explain", {"repo_path": "/tmp/r"}, ok_http())
-    assert json.loads(out["content"][0]["text"])["plan"] == plan
+    explained = json.loads(out["content"][0]["text"])["plan"]
+    assert explained["env"] == {"A": "<redacted>"}
+    assert explained["services"][0]["env"] == {"PASSWORD": "<redacted>"}
+    assert plan["env"] == {"A": "one"}
     assert seen["repo"] == "/tmp/r"

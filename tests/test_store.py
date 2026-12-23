@@ -62,6 +62,7 @@ def test_touch_host_updates_last_seen(store):
 def test_job_crud_and_running_count(store):
     store.create_job(make_job())
     assert store.get_job("bld-1")["state"] == "queued"
+    assert store.get_job("bld-1")["cancel_ack"] == 1
     store.update_job("bld-1", state="running", host="worker-c")
     assert store.running_count("worker-c") == 1
     assert store.running_count("worker-a") == 0
@@ -71,6 +72,7 @@ def test_job_crud_and_running_count(store):
 def test_update_job_guards_fields(store):
     store.create_job(make_job())
     assert store.update_job("bld-1")["state"] == "queued"
+    assert store.update_job("bld-1", cancel_ack=0)["cancel_ack"] == 0
     with pytest.raises(ValueError):
         store.update_job("bld-1", repo="nope")
     with pytest.raises(ValueError):
@@ -93,6 +95,22 @@ def test_find_cache_ignores_failed_jobs(store):
     store.create_job(make_job(exit_code=1, state="failed", updated=100.0))
     assert store.find_cache("t1", '["pytest"]', "img", '["linux"]', now=150, ttl=100,
                             repo="r") is None
+
+
+def test_find_cache_isolates_env_and_services(store):
+    common = {"tree_id": "t1", "cmd": '["pytest"]', "image": "img",
+              "needs": '["linux"]', "state": "done", "exit_code": 0, "updated": 100.0}
+    store.create_job(make_job(job_id="default", **common))
+    store.create_job(make_job(job_id="env", env='{"A": "1"}', **common))
+    store.create_job(make_job(job_id="service", services='[{"name": "db"}]', **common))
+    args = ("t1", '["pytest"]', "img", '["linux"]')
+    assert store.find_cache(*args, now=150, ttl=100, repo="r")["id"] == "default"
+    assert store.find_cache(*args, now=150, ttl=100, repo="r",
+                            env_json='{"A": "1"}')["id"] == "env"
+    assert store.find_cache(*args, now=150, ttl=100, repo="r",
+                            services_json='[{"name": "db"}]')["id"] == "service"
+    assert store.find_cache(*args, now=150, ttl=100, repo="r",
+                            env_json='{"A": "2"}') is None
 
 
 def test_memory_store_works():
@@ -162,6 +180,44 @@ def test_old_jobs_table_gets_requested_host_migration(tmp_path):
     job = migrated.create_job({"id": "bld-1", "repo": "r", "cmd": "[]", "image": "i",
                                "created": 1, "updated": 1})
     assert job["requested_host"] == ""
+    assert job["env"] == "{}" and job["services"] == "[]"
+    assert job["cancel_ack"] == 1
+    migrated.close()
+
+
+def test_cancel_ack_migration_marks_hosted_cancelled_unacked(tmp_path):
+    import time
+    from dispatch.server import Manager
+
+    path = str(tmp_path / "legacy-cancelled.db")
+    raw = sqlite3.connect(path)
+    raw.execute("""CREATE TABLE jobs (
+        id TEXT PRIMARY KEY, repo TEXT NOT NULL, cmd TEXT NOT NULL, image TEXT NOT NULL,
+        needs TEXT NOT NULL, requested TEXT NOT NULL, tree_id TEXT NOT NULL,
+        caches TEXT NOT NULL, state TEXT NOT NULL, host TEXT, workspace TEXT,
+        exit_code INTEGER, duration REAL, attempts INTEGER NOT NULL DEFAULT 0,
+        cache_hit INTEGER NOT NULL DEFAULT 0, timeout_s INTEGER NOT NULL DEFAULT 600,
+        created REAL NOT NULL, updated REAL NOT NULL,
+        lease_until REAL NOT NULL DEFAULT 0, logs TEXT NOT NULL DEFAULT '', error TEXT)""")
+    raw.execute("""INSERT INTO jobs(
+        id, repo, cmd, image, needs, requested, tree_id, caches, state, host, workspace,
+        exit_code, duration, attempts, cache_hit, timeout_s, created, updated, lease_until,
+        logs, error) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        ("old-cancelled", "r", "[]", "i", "[]", "auto", "t", "[]", "cancelled",
+         "worker-c", None, 0, 1, 0, 0, 60, 1, 1, 0, "", None))
+    raw.commit()
+    raw.close()
+    migrated = Store(path)
+    assert migrated.get_job("old-cancelled")["cancel_ack"] == 0
+    manager = Manager(migrated)
+    assert manager.retry("old-cancelled")[1] == 409
+    migrated.update_job("old-cancelled", cancel_ack=2)
+    assert manager.retry("old-cancelled")[1] == 409
+    migrated.add_host("worker-c", ["linux"], 1, "token")
+    migrated.touch_host("worker-c", time.time())
+    manager.heartbeat({"running": []}, "worker-c")
+    assert migrated.get_job("old-cancelled")["cancel_ack"] == 1
+    assert manager.retry("old-cancelled")[1] == 200
     migrated.close()
 
 
@@ -182,3 +238,5 @@ def test_update_job_cas_checks_expected_state_and_fields(store):
     assert updated["state"] == "running" and updated["updated"] == 10.0
     with pytest.raises(ValueError):
         store.update_job_cas("bld-1", {"state": "running"}, {"repo": "x"}, 11.0)
+    updated = store.update_job_cas("bld-1", {"state": "running"}, {"cancel_ack": 0}, 12.0)
+    assert updated["cancel_ack"] == 0

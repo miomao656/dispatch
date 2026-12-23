@@ -4,6 +4,32 @@ All notable user-visible changes are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and releases use
 [Semantic Versioning](https://semver.org/).
 
+## [2.2.0] — 2026-12-23
+
+### Added
+
+- Build plans and job submissions support validated `env` mappings and Docker `services` sidecars.
+- Per-job Docker networks, DNS aliases, bounded readiness probes, cancellation, and orphan cleanup
+  for sidecar containers and networks. Env/services participate in cache identity and leases, while
+  public job output remains redacted.
+- CLI `--env KEY=VALUE` forwarding and MCP `env`/`services` fields.
+
+### Fixed
+
+- Cancel/retry now waits for the old worker to acknowledge stop before reusing a job id.
+- Readiness argv is literal for lists, service setup shares the job deadline, and sidecars have
+  hardening/resource limits without forcing a user or capability drop.
+- Explain output redacts env values, and Docker commands pass values through subprocess environments
+  rather than argv. Container sweeps retain only explicitly tracked active sidecars.
+- Retry is strict and atomic: cancelled jobs require acknowledgement, legacy hosted cancellations migrate
+  as unacknowledged, and state/ack races cannot clobber a newer row. Failed cleanup is retried before the
+  worker releases the job; Docker deadlines and native pre-start cancellation are enforced consistently.
+- Added authenticated admin cancel acknowledgement for known-dead workers, main-container cleanup tracking,
+  spawn-boundary cancellation checks, and retry artifact preservation. Housekeeping cannot release an active
+  execution; only an exited job with confirmed cleanup is released.
+- Serialized housekeep cleanup retries with new starts, restricted admin acknowledgement to stale/missing
+  workers unless already acknowledged, and required custom Docker runners to support cancellation.
+
 ## [2.1.1] — 2026-12-18
 
 ### Fixed

@@ -144,7 +144,7 @@ def test_artifact_upload_download_summary_and_cleanup(http_call, host, manager,
     http_call("POST", "/v1/jobs/%s/retry" % job["id"], {})
     _, retried = http_call("GET", "/v1/jobs/" + job["id"])
     assert retried["artifacts"] == [] and retried["test_summary"] is None
-    assert not os.path.exists(manager._artifact_path(job["id"]))
+    assert os.path.exists(manager._artifact_path(job["id"]))
 
     # Artifact files are removed with old terminal jobs.
     manager.store.update_job(job["id"], state="done", updated=1.0,

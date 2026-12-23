@@ -4,8 +4,8 @@ Scope: `dispatch` is both a **service** (control plane + agents) and an importab
 (`Manager`, `scheduler`, `runner`, `Store`). This document is the contract: every row is either
 covered by a named test or explicitly out of scope. When a use case is added, add it here first.
 
-Verification for the whole table: `python3 -m pytest` → **full suite passed, 100 % coverage**
-(`--cov-fail-under=95` in `pyproject.toml`).
+Verification for the whole table: `python3 -m pytest` → **full suite passed, 100 % coverage**;
+the `pyproject.toml` gate is 95%, and the current suite remains at 100%.
 
 ## Actors
 
@@ -34,6 +34,7 @@ Verification for the whole table: `python3 -m pytest` → **full suite passed, 1
 | U46 | Pin a job to one worker (`dispatch run --host worker-c`, MCP `host`); a live busy/draining worker queues the job; a stale/missing pin falls through to a live worker or local | `requested_host` job column; `scheduler.host_eligible` host filter; `_assign_queued` honours it | `test_requested_host_restricts_placement`, `test_requested_host_places_on_that_worker_and_queues_otherwise`, `test_decide_live_pinned_busy_host_queues`, `test_decide_draining_requested_host_still_queues`, `test_run_passes_host_constraint_and_syncs_to_placed_host`, `test_old_jobs_table_gets_requested_host_migration` |
 | U48 | Auto placement always has a home: live compatible worker → remote; otherwise (all down, busy/full, repo-busy, draining or label-incompatible) → local on the requesting device. Stale/missing pinned hosts fall through the same way; `where: remote` queues. | `scheduler.host_active` + `scheduler.decide` fallback; `state=local` handled by the shared runner | `test_decide_falls_back_local_when_no_live_hosts`, `test_decide_remote_queues_when_no_live_hosts`, `test_decide_stale_requested_host_reroutes_to_live_host`, `test_decide_stale_requested_host_without_live_falls_back_local`, `test_decide_fresh_draining_host_falls_back_local`, `test_decide_busy_live_host_falls_back_local`, `test_submit_falls_back_to_local_without_live_workers`, `test_submit_remote_without_live_workers_queues`, `test_submit_pinned_host_outage_reroutes_then_falls_back_local` |
 | U56 | A `--backend native` Mac worker executes shell commands without Docker: streams logs, enforces timeout/cancel by process group, uploads artifacts, cleans workspaces and symlinks caches into `cache_root`; image/CPU/memory limits are not enforced | `dispatch.agent` native backend, `native_cmd`, `_native_runner` | `test_native_cmd_symlinks_caches_and_replaces_files_and_dirs`, `test_native_agent_execute_streams_artifacts_and_cleans`, `test_native_runner_success_timeout_and_consumer_exception`, `test_native_agent_force_workspace_inside_root_and_flushes_logs`, `test_native_agent_artifact_failure_is_logged` |
+| U64 | Build plans and submissions accept validated job `env` and Docker `services`; leases carry them, retries preserve them, explain output is redacted, and custom local runners cannot silently drop env | profile normalization/redaction, `Manager.submit`/`_lease`, runner/CLI/MCP forwarding | `test_env_validation_and_inline_toml`, `test_service_validation_and_normalized_plan`, `test_redact_plan_preserves_original_and_redacts_service_env`, `test_env_services_validation`, `test_env_services_lease_public_and_retry`, `test_run_cli_env_flag_and_validation`, `test_tools_call_routes_to_api`, `test_custom_local_runner_rejects_env_instead_of_dropping_it`, `test_legacy_custom_runner_rejects_env_clearly`, `test_legacy_custom_runner_rejects_missing_cancel_event` |
 
 ## 2. Execution lifecycle
 
@@ -45,11 +46,12 @@ Verification for the whole table: `python3 -m pytest` → **full suite passed, 1
 | U14 | Streamed logs are captured while the job runs | agent chunks → `POST /v1/attempts/{id}/log` | `test_execute_streams_chunks_and_reports_finish`, `test_log_and_finish_lifecycle` |
 | U15 | Huge output cannot blow up the database | 1 MB cap with truncation marker | `test_log_is_capped`, `test_server.py: _capped` tests |
 | U16 | Job timeout kills the container and reports 124 | agent timer + `docker kill` | `test_docker_runner_timeout_kills`, `test_execute_timeout_reports_124` |
-| U17 | Cancelling a running job stops the container | cancel list in heartbeat → agent kills | `test_cancel_is_propagated_on_heartbeat`, `test_heartbeat_kills_cancelled_jobs` |
+| U17 | Cancelling a running job stops the container and retry waits for the worker's stop acknowledgement | cancel list in heartbeat → agent kills; `cancel_ack` lifecycle | `test_cancel_is_propagated_on_heartbeat`, `test_heartbeat_kills_cancelled_jobs`, `test_cancel_retry_waits_for_worker_ack`, `test_retry_cancelled_requires_ack_for_stale_or_missing_worker`, `test_kill_releases_running_only_after_execute_thread_exits`, `test_failed_cleanup_is_retried_by_housekeep`, `test_housekeep_does_not_release_blocked_execute`, `test_housekeep_cleanup_retry_excludes_new_start`, `test_main_container_cleanup_failure_retains_running_until_success`, `test_ack_cancel_route_allows_operator_recovery_after_crash`, `test_ack_cancel_command` |
 | U18 | Cancelling a queued/not-yet-running job just removes it | state guard | `test_cancel_retry_and_unknown` |
-| U19 | Retry a finished job (after fixing the cause) | `/retry` resets state | `test_cancel_retry_and_unknown`, `test_tools_call_routes_to_api` (retry), CLI test |
+| U19 | Retry a finished job (after fixing the cause) | `/retry` resets state | `test_cancel_retry_and_unknown`, `test_tools_call_routes_to_api` (retry), CLI test, `test_retry_race_does_not_clobber_changed_job`, `test_retry_race_preserves_new_attempt_artifacts` |
 | U20 | Jobs started but never picked up are failed, not stuck | `scheduler.stale_update` (queued/pending_sync/ready TTL) | `test_stale_pre_execution_jobs_are_failed`, `test_stale_update_only_fails_old_pre_execution_jobs` |
 | U43 | A finished job's workspace is removed immediately — before the terminal finish report (success, failure, timeout); persistent caches stay and removal cannot escape `workspace_root` | `execute` → `remove_workspace` before `/finish` (+ finally fallback); `workspace_ttl` sweep is the crash fallback | `test_execute_streams_chunks_and_reports_finish`, `test_execute_reports_runner_exception`, `test_execute_removes_workspace_before_reporting_finish`, `test_execute_timeout_reports_124`, `test_remove_workspace_is_confined_to_root` |
+| U65 | Docker sidecars use hardened per-job networks and DNS aliases, literal argv readiness probes, execute-wide deadlines, and cleanup on success, failure, timeout, or cancellation; native workers reject them clearly | `service_cmd`, `Agent._start_services`/`_wait_ready`, cleanup and cancellation paths | `test_docker_cmd_env_network_and_service_command`, `test_readiness_argv_is_literal_for_lists_and_shell_for_strings`, `test_services_start_ready_job_and_cleanup`, `test_service_startup_failure_cleans_up_without_job`, `test_service_readiness_timeout_is_bounded_and_cleaned`, `test_network_setup_execute_deadline_reports_124_and_cleans_up`, `test_readiness_execute_deadline_reports_124_and_cleans_up`, `test_cancel_during_readiness_prevents_job_and_cleans_up`, `test_native_services_rejected_and_env_forwarded`, `test_failed_cleanup_is_retried_by_housekeep`, `test_no_sidecar_slow_setup_passes_remaining_timeout`, `test_zero_remaining_timeout_never_invokes_runner`, `test_runner_return_after_deadline_reports_124`, `test_native_prestart_cancellation_skips_runner`, `test_docker_runner_zero_timeout_expires`, `test_docker_spawn_cancellation_kills_instead_of_returning_zero`, `test_native_spawn_cancellation_kills_instead_of_returning_zero`, `test_runner_cancellation_during_stream_or_wait` |
 
 ## 3. Hosts
 
@@ -62,6 +64,7 @@ Verification for the whole table: `python3 -m pytest` → **full suite passed, 1
 | U25 | Host advertises its own workspace root and container uid | heartbeat capability fields | `test_workspace_root_comes_from_the_host`, `test_heartbeat_advertises_workspace_root` |
 | U26 | Root workers and non-root workers both work | `uid` honoured (incl. 0), agent chowns when root | `test_docker_cmd_chowns_for_root_agent`, `test_host_workspace_root_and_migration` |
 | U44 | Idle workers stay clean without manual cron: stale workspaces and orphan managed containers are swept while active jobs are shielded; caches prune LRU only when idle; dangling images prune at most hourly | `Agent.housekeep` → `sweep_workspaces(keep=…)`, `sweep_containers`, `prune_caches`, `prune_dangling_images` | `test_housekeep_sweeps_idle_workspaces_and_prunes_only_when_idle`, `test_sweep_workspaces_respects_keep`, `test_sweep_containers_removes_orphans_and_keeps_active`, `test_docker_ps_managed_and_prune_dangling` |
+| U66 | Env/services differences cannot share cached results, and active sidecar containers/networks are retained while true orphans are swept | cache key includes canonical env/services JSON; container/network sweeps | `test_find_cache_isolates_env_and_services`, `test_manager_cache_key_includes_env_and_services`, `test_docker_network_helpers_and_sweeps`, `test_agent_housekeep_sweeps_networks_and_cleanup_is_best_effort` |
 
 ## 4. Results & observability
 
@@ -108,7 +111,7 @@ Verification for the whole table: `python3 -m pytest` → **full suite passed, 1
 | U39 | Drive the manager in-process (tests, another frontend) | `Manager(Store(...))` returns `(payload, code, error)` | most `test_server.py` tests call the handler, `test_manager_unknown_entities` calls `Manager` directly |
 | U40 | Reuse placement logic standalone | `dispatch.scheduler.*` is pure | `test_scheduler.py` |
 | U41 | Reuse submit/sync/wait | `dispatch.runner.run_job` | `test_runner.py` |
-| U42 | Persist state across restarts / migrate old DBs | SQLite WAL + `Store._migrate` | `test_host_workspace_root_and_migration`, `test_claim_assign_and_purge` |
+| U42 | Persist state across restarts / migrate old DBs | SQLite WAL + `Store._migrate` | `test_host_workspace_root_and_migration`, `test_claim_assign_and_purge`, `test_cancel_ack_migration_marks_hosted_cancelled_unacked` |
 
 ## 7. Explicitly out of scope (v1)
 

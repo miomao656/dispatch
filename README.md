@@ -34,7 +34,7 @@ Install one role from a checkout (idempotent and env-driven):
 Or install the client package:
 
 ```bash
-uv tool install "git+https://github.com/miomao656/dispatch@v2.1.1"
+uv tool install "git+https://github.com/miomao656/dispatch@v2.2.0"
 ```
 
 `bootstrap.sh client` writes `~/.local/bin/dispatch` and `dispatch-mcp` wrappers that source
@@ -74,7 +74,7 @@ flowchart LR
 2. The hub chooses a worker, queues the job, or marks it for local fallback.
 3. The client syncs the working tree **directly to the chosen worker** — not through the hub.
 4. The worker runs the command, streams logs through the hub, and reports the result.
-5. Results are cached by tree, command, image and labels, so the same job can replay instantly.
+5. Results are cached by tree, command, image, labels, environment and services, so the same job can replay instantly.
 
 `--where auto` (the default) runs locally if no compatible live worker can take the job; use `--where remote` to
 queue instead. `--host NAME` prefers that worker: a live but busy or draining pin waits in the queue, while a
@@ -118,7 +118,7 @@ reload semantics are in [docs/harness-integration.md](docs/harness-integration.m
 Prefer `.dispatch/build.json` (schema 2; JSON) in the repository. It supports `adapter` (built-in:
 `cargo`, `pytest`, `node`, `gradle`), `cmd`, `setup` (shell commands before `cmd`), `workdir` (relative and
 confined to the repo), `cache`, `artifacts`, `test_summary`, `needs`, `timeout_s`, `cpus`, `memory_mb`, `host`
-and `where`:
+and `where`, plus optional `env` and `services`:
 
 ```json
 {
@@ -134,6 +134,43 @@ and `where`:
   "timeout_s": 1800
 }
 ```
+
+`env` maps environment variable names to string values for the job container. `services` declares
+Docker sidecars with a unique DNS-safe `name`, a safe `image`, optional string `env`, and a required
+`ready` probe (a non-empty shell string or non-empty argv list). For example:
+
+```json
+{
+  "schema": 2,
+  "image": "python:3.13-slim",
+  "env": {"TEST_DATABASE_URL": "postgresql://postgres:5432/app"},
+  "services": [{
+    "name": "postgres",
+    "image": "postgres:18",
+    "env": {"POSTGRES_DB": "app"},
+    "ready": ["pg_isready", "-U", "postgres"]
+  }],
+  "cmd": ["python3", "-m", "pytest", "-q"]
+}
+```
+
+Services are Docker-only. Each job gets a `dispatch-<job>-net` user-defined network; a service is
+reachable by its `name` as the network alias. The agent starts each service, polls `ready` inside its
+container (60-second default timeout), attaches the job container to the same network, and removes
+service containers and the network on success, failure, timeout, or cancellation. Env and service
+values are included in cache identity but are not exposed in public job listings or the dashboard.
+Legacy TOML accepts inline JSON objects for `env` and JSON arrays for `services` as well.
+
+Plans allow at most 8 services, 64 env entries per mapping, 8192-character env values, and
+4096-character readiness probes (string or joined argv); NUL is rejected. `explain` redacts job and
+service env values. Plan env is **not a secret store**: values are stored plaintext in hub SQLite and
+sent to the worker lease, so do not put secrets in build plans.
+
+Sidecars use `--init`, `no-new-privileges`, and a PID limit, and inherit the job's CPU/memory limits.
+They intentionally use the image-default user and capabilities because official entrypoints may need
+to drop privileges themselves; they have no host ports and are isolated on the per-job network.
+Docker execution uses one execute-wide deadline, including sidecar setup; the job runner receives only
+the remaining positive timeout.
 
 The legacy flat-TOML profile remains supported (no dependency):
 
@@ -166,6 +203,12 @@ must be cancellable.
 `dispatch metrics` emits Prometheus text; `dispatch host-rotate <name>` and `dispatch host-remove <name>` manage
 workers. If a worker dies with a job running, dispatch reroutes it to another live worker (the client re-syncs
 and continues) or, for auto jobs with no replacement, converts it to local execution; a second loss fails it.
+
+If the old worker is known to be dead or gone, an operator can acknowledge its cancellation with
+`POST /v1/jobs/{id}/ack-cancel` or `dispatch ack-cancel <id>`. This is idempotent for an already acknowledged
+cancelled job and returns 409 for jobs that are not cancelled. Use it only after confirming the old worker is
+gone; a fresh live worker is rejected with 409 unless the job is already acknowledged. A worker restart with an
+empty `running` list acknowledges cancellation through the normal heartbeat.
 Queued work (`where=remote` or a busy pinned host) becomes `pending_sync` when a worker heartbeats so the client
 still syncs before it runs. Result cache hits are scoped to the repo and bypassed when artifacts are requested;
 the tree hash includes staged and untracked content. A worker is eligible for placement only after its first
@@ -176,7 +219,8 @@ heartbeat.
 `--artifact 'junit.xml'` (repeatable; relative globs and directories allowed) returns matching workspace files as
 one `tar.gz` per job. JUnit XML inside is summarized (`passed/tests`, failures/errors/skipped, failed case names)
 on the dashboard and job API; `GET /v1/jobs/{id}/artifact` downloads it. Bundles are capped at 25 MiB, stored
-under `artifact_root`, and removed with retention or retry. Local-fallback jobs upload through the same store.
+under `artifact_root`, and removed with retention. Retry preserves artifact files so a fast new attempt cannot
+have them deleted. Local-fallback jobs upload through the same store.
 
 `--idempotency-key KEY` deduplicates submits. `--cpus` and `--memory-mb` apply Docker limits; local fallback
 honors `--timeout` (exit 124 on expiry). `DISPATCH_LOCAL_SLOTS` (default 1) and `DISPATCH_LOCAL_LOCK_DIR` cap
@@ -197,6 +241,10 @@ with none registered, `where=auto` falls back locally and `where=remote` queues.
 and Docker CPU/memory limits; install project toolchains (Xcode, Rust, etc.) on the worker itself. They require
 Python 3.9+ and a POSIX `sh` (Git Bash on Windows) and have no container isolation. See
 [docs/macos-native-worker.md](docs/macos-native-worker.md) for macOS verification notes and limits.
+Native workers check cancellation before setup and before launching the process. Custom Docker runners
+used with job env must accept `env` and `cancel_event` keywords or `**kwargs`; legacy signatures fail clearly
+instead of silently dropping values or spawning after cancellation. Cancellation at the process/container
+launch boundary returns exit 125 after the process or container is stopped.
 
 ```sh
 dispatch host-add mac-runner --slots 1 --labels darwin,macos \
@@ -217,6 +265,10 @@ The agent cleans up after every build; no cron or manual sweep is needed for nor
 - **Orphan containers** carry `dispatch.managed=1` and `dispatch.job=<id>` labels plus `--init`; a container
   whose job is no longer running (agent crash, cancel race) is killed and force-removed on housekeeping.
   Timeouts and a broken log pipe also kill and `docker rm -f` the container, with a client-side fallback.
+- **Cleanup failures stay pending** instead of being acknowledged. Failed sidecar/network removals remain
+  tracked and the job remains in `running` while housekeeping retries them. Cancelled jobs can be retried
+  only after `cancel_ack=1`, even when the recorded worker is stale or missing. Cleanup retries are serialized
+  with new job starts so an old housekeep snapshot cannot touch a new attempt.
 - **Caches** (`cache_root`, e.g. Cargo target/registry) are LRU-pruned to `--cache-max-mb` (default 4096) only
   while the worker is idle — never while a job may hold a cache mount.
 - **Native workers** perform the same workspace/cache cleanup and skip all Docker sweeps; timeout/cancel kills
@@ -236,7 +288,7 @@ The agent cleans up after every build; no cron or manual sweep is needed for nor
 | [docs/how-it-works.md](docs/how-it-works.md) | diagrams and explained states: placement, job lifecycle, heartbeats |
 | [docs/harness-integration.md](docs/harness-integration.md) | per-harness wiring, reload semantics and agent guidance |
 | [docs/harness-ux-research.md](docs/harness-ux-research.md) | research: simpler MCP and session flows for coding agents |
-| [USE-CASES.md](USE-CASES.md) | supported contract: 63 use cases → the test proving each |
+| [USE-CASES.md](USE-CASES.md) | supported contract: 66 use cases → the test proving each |
 | [docs/versioning.md](docs/versioning.md) | stable interfaces, SemVer and deprecation policy |
 | [CHANGELOG.md](CHANGELOG.md) | release history of user-visible changes |
 | [deploy/README.md](deploy/README.md) | generic hub, Docker, systemd and native worker deployment templates |
@@ -257,7 +309,7 @@ escapes are refused). See [SECURITY.md](SECURITY.md) for deployment guidance.
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
-.venv/bin/python -m pytest        # full test suite + coverage gate (currently 100 %)
+.venv/bin/python -m pytest        # full suite; pyproject gate is 95%, current suite is 100%
 ```
 
 MIT licensed.

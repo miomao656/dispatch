@@ -17,6 +17,7 @@ def test_parse_value_types_and_errors():
     assert profile._parse_value("3", "x") == 3
     assert profile._parse_value("3.5", "x") == 3.5
     assert profile._parse_value('["a", "b"]', "x") == ["a", "b"]
+    assert profile._parse_value('{"A": "x"}', "x") == {"A": "x"}
     assert profile._parse_value('"hello"', "x") == "hello"
     with pytest.raises(profile.ProfileError, match="has no value"):
         profile._parse_value("", "x")
@@ -119,7 +120,7 @@ def test_resolve_overrides_profile_and_detection(tmp_path):
         "host": "worker-c", "timeout": 10, "caches": [{"path": "x", "key": "y"}],
         "artifacts": ["a"], "needs": ["linux"], "cpus": 2, "memory_mb": 512,
         "adapter": None, "source": "none", "schema": 1, "setup": [],
-        "workdir": ".", "test_summary": None,
+        "workdir": ".", "test_summary": None, "env": {}, "services": [],
     }
 
 
@@ -211,3 +212,64 @@ def test_schema_value_and_no_detection_errors(tmp_path):
     empty.mkdir()
     with pytest.raises(profile.ProfileError, match="no .dispatch.toml and no recognized"):
         profile.resolve(empty)
+
+
+def test_env_validation_and_inline_toml(tmp_path):
+    assert profile.clean_env({"A": "1", "_B": "two"}) == {"A": "1", "_B": "two"}
+    for bad in (None, [], "x", {1: "x"}, {"1BAD": "x"}, {"A": 1}, {"A": "x\x00y"},
+                {str(index): "x" for index in range(65)}, {"A": "x" * 8193}):
+        with pytest.raises(profile.ProfileError):
+            profile.clean_env(bad)
+    (tmp_path / ".dispatch.toml").write_text(
+        'cmd = ["echo", "ok"]\nimage = "img"\nenv = {"A": "inline"}\n')
+    assert profile.load_profile(tmp_path)["env"] == {"A": "inline"}
+
+
+def test_service_validation_and_normalized_plan(tmp_path):
+    service = {"name": "postgres", "image": "postgres:18", "ready": ["pg_isready"]}
+    assert profile.clean_services([service]) == [
+        {"name": "postgres", "image": "postgres:18", "env": {}, "ready": ["pg_isready"]}]
+    assert profile.clean_services([dict(service, ready="pg_isready", env={"A": "x"})])[0]["ready"] == "pg_isready"
+    bad_services = [
+        None, {}, [1],
+        [dict(service, extra=True)],
+        [{"name": "postgres", "image": "postgres:18"}],
+        [dict(service, name="Bad")],
+        [service, service],
+        [dict(service, image=1)],
+        [dict(service, image="bad image")],
+        [dict(service, env={"A": 1})],
+        [dict(service, ready="")],
+        [dict(service, ready=[])],
+        [dict(service, ready=["ok", ""])],
+        [dict(service, ready=1)],
+        [dict(service, ready="bad\x00probe")],
+        [dict(service, ready=["bad\x00probe"])],
+        [dict(service, ready="x" * 4097)],
+        [dict(service, ready=["x" * 4097])],
+        [dict(service, name="s%d" % index) for index in range(9)],
+    ]
+    for bad in bad_services:
+        with pytest.raises(profile.ProfileError):
+            profile.clean_services(bad)
+    (tmp_path / ".dispatch").mkdir()
+    plan = {"schema": 2, "cmd": ["echo", "ok"], "image": "img",
+            "env": {"A": "one"}, "services": [service]}
+    (tmp_path / ".dispatch" / "build.json").write_text(json.dumps(plan))
+    resolved = profile.resolve(tmp_path)
+    assert resolved["env"] == {"A": "one"}
+    assert resolved["services"][0]["name"] == "postgres"
+    assert profile.resolve(tmp_path, env={"B": "two"}, services=[])["env"] == {"B": "two"}
+
+
+def test_redact_plan_preserves_original_and_redacts_service_env():
+    plan = {"cmd": ["echo"], "env": {"A": "one"},
+            "services": [{"name": "db", "image": "postgres:18",
+                          "env": {"PASSWORD": "value"}, "ready": "pg_isready"}]}
+    redacted = profile.redact_plan(plan)
+    assert redacted["env"] == {"A": "<redacted>"}
+    assert redacted["services"][0]["env"] == {"PASSWORD": "<redacted>"}
+    assert redacted["cmd"] == ["echo"]
+    assert plan["env"] == {"A": "one"}
+    assert plan["services"][0]["env"] == {"PASSWORD": "value"}
+    assert redacted is not plan and redacted["cmd"] is not plan["cmd"]
