@@ -30,19 +30,43 @@ or receive the values explicitly.
 
 ```sh
 rsync -a --exclude .venv --exclude .git ~/projects/dispatch/ worker-docker:~/dispatch/
-ssh worker-docker 'cd ~/dispatch && docker build -f Dockerfile.agent -t dispatch-agent:0.6 .'
+ssh worker-docker 'cd ~/dispatch && docker build -f Dockerfile.agent -t dispatch-agent:2.4.1 .'
 ssh worker-docker 'docker run -d --name dispatch-agent --restart unless-stopped \
   -v /var/run/docker.sock:/var/run/docker.sock \
   -v /home/worker/dispatch/ws:/home/worker/dispatch/ws \
   -v /home/worker/dispatch/cache:/home/worker/dispatch/cache \
   --env-file /home/worker/dispatch/agent.env \
-  dispatch-agent:0.6 --name worker-docker --server http://hub.example:8129 \
+  dispatch-agent:2.4.1 --name worker-docker --server http://hub.example:8129 \
   --slots 3 --uid 1000 \
   --cache-root /home/worker/dispatch/cache --workspace-root /home/worker/dispatch/ws'
 ```
 
 `agent.env` (mode 600) holds `DISPATCH_URL` and `DISPATCH_HOST_TOKEN`; the agent reads `DISPATCH_HOST_TOKEN`
 from its environment, so the token is not in `docker inspect` argv/`ps`.
+
+The agent image tag should match the dispatch release you are deploying. The agent code itself changes rarely;
+worker-only fixes can also be applied by recreating the container with the same image and args.
+
+### Optional: Android API-37 worker image
+
+The built-in Gradle image (`ghcr.io/cirruslabs/android-sdk:36`) ships Android API 36. A repository that needs
+API 37 plus `build-tools 36.0.0` and `platform-tools` can use the optional recipe in
+[`Dockerfile.android-sdk37`](Dockerfile.android-sdk37):
+
+```sh
+# build on each worker (or build once and docker save | ssh worker docker load)
+docker build -t dispatch-android-sdk:37 -f deploy/Dockerfile.android-sdk37 .
+
+# verify it from uid 1000, the uid jobs run as
+docker run --rm --user 1000:1000 --entrypoint sh dispatch-android-sdk:37 \
+  -c 'ls /opt/android-sdk-linux/platforms; echo $ANDROID_PLATFORM_VERSION'
+```
+
+The image keeps `ANDROID_HOME=/opt/android-sdk-linux` and reports `ANDROID_PLATFORM_VERSION=37`. A build plan
+can then use `"image": "dispatch-android-sdk:37"` with `workdir: androidApp` and only a Gradle cache; no
+per-job SDK copy or `sdkmanager` setup is needed. See the Gradle/Android example in the
+[main README](../README.md#gradle-and-android). The built-in default image remains `android-sdk:36` for
+portable defaults.
 
 ## systemd worker (Linux, root)
 
@@ -59,7 +83,7 @@ ssh worker-systemd 'systemctl daemon-reload && systemctl enable --now dispatch-a
 
 The native backend runs commands in the synced workspace without Docker. Register the worker with platform
 labels (`darwin,macos` on macOS; `windows` on Windows) and start it with `--backend native`; see
-[README §Native workers](../README.md#native-workers-macos-linux-windowsgit-bash) for the command and limits.
+[README §Hosts, SSH and native workers](../README.md#hosts-ssh-and-native-workers) for the command and limits.
 Install the project toolchains on the worker itself. The backend requires Python 3.9+ and a POSIX `sh`
 (on Windows use Git Bash).
 
@@ -70,9 +94,20 @@ workspaces and orphan `dispatch.managed=1` containers are swept while jobs run, 
 `--cache-max-mb` when idle, and dangling images are pruned hourly. Two things stay manual:
 
 - **Obsolete tagged images** (old `dispatch-agent:<version>`, retired base images). Keep the pre-pull list
-  (`engine-ci:1.100.1`, `python:3.14-slim`, `node:24-bookworm`, `ghcr.io/cirruslabs/android-sdk:36`) and the
-  current agent image; remove the rest by hand on the host:
+  (`engine-ci:1.100.1`, `python:3.14-slim`, `node:24-bookworm`, `ghcr.io/cirruslabs/android-sdk:36`,
+  optional `dispatch-android-sdk:37`) and the current agent image; remove the rest by hand on the host:
   `ssh worker-docker 'docker rmi dispatch-agent:0.1 rust:1.100.1-bookworm'` (never
   `docker image prune -a --force` blindly — it deletes pre-pulls).
 - **A one-off workspace/cache check:** `ssh <worker> 'du -sh <workspace_root>/* <cache_root>/*'` — the workspace
-  root should be empty between jobs; the cache is capped by the agent.
+  root should be empty between jobs; the cache is capped by the agent. Mixing large Cargo and Gradle caches?
+  Start the agent with a larger limit, e.g. `--cache-max-mb 12288`.
+
+## Verify after deploying
+
+```sh
+curl -s http://hub.example:8129/healthz      # {"ok": true, "version": "2.4.1"}
+dispatch --version                           # 2.4.1
+dispatch doctor                              # local/hub versions match; no stale MCP bridges
+dispatch hosts                               # workers ready
+dispatch run --repo ~/projects/dispatch --image python:3.14 -- 'python3 -m pytest -q'
+```

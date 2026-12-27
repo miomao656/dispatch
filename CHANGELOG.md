@@ -4,6 +4,23 @@ All notable user-visible changes are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and releases use
 [Semantic Versioning](https://semver.org/).
 
+## [2.4.1] — 2026-12-27
+
+### Added
+
+- Optional Android API-37 worker image recipe in `deploy/Dockerfile.android-sdk37`: builds
+  `dispatch-android-sdk:37` from `ghcr.io/cirruslabs/android-sdk:36` with `platforms;android-37.0`,
+  `build-tools;36.0.0`, `platform-tools`, and `ANDROID_PLATFORM_VERSION=37`. Documented build/load steps and a
+  cached Gradle build-plan example; no per-job SDK copy is needed with the baked image.
+
+### Changed
+
+- Documentation refresh for 2.4.x: cleaner README with quick start, everyday-command table, placement/caching
+  summaries, Gradle/Android guidance, troubleshooting and docs index; updated ONBOARDING, deploy guide,
+  harness integration, agent skill, security, contributing and versioning docs with current versions, tool
+  list, `dispatch doctor`/`--version`, detached MCP follow-up, dashboard behavior and the API-37 image.
+- Docs and image-recipe consistency are covered by repo-asset tests.
+
 ## [2.4.0] — 2026-12-27
 
 ### Fixed

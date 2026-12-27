@@ -6,7 +6,7 @@ Please **do not** open a public issue for a suspected vulnerability. Use GitHub'
 [private vulnerability reporting](https://github.com/miomao656/dispatch/security/advisories/new) for this
 repository. Include the affected version, a minimal reproduction, the impact, and any suggested mitigation.
 
-Supported versions: the latest 1.x release receives security fixes; older 0.x releases are unsupported.
+Supported versions: the latest 2.x release receives security fixes; older releases are unsupported.
 
 ## Deployment notes
 
@@ -22,6 +22,8 @@ RBAC, multi-tenancy, audit log, or rate limiting.
   worker with the agent's user permissions.
 - Local fallback (`state=local`) executes on the requesting device. The hub cannot stop that process; use
   `where=remote` when jobs must be hub-managed and cancellable.
+- The detached `dispatch.follow` helper used by bounded MCP waits runs on the requester with the same
+  privileges as local fallback; it does not bypass hub authentication or container boundaries.
 - Treat artifacts and logs as untrusted input. They are size-capped and confined to configured roots, but
   review them before opening or executing.
 

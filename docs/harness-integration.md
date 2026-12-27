@@ -39,25 +39,27 @@ Entry in `~/.dsh/cordis.patch.yml` (applied to every profile):
 ```
 
 Tools surface as `mcp__dispatch__validate`, `…__explain`, `…__submit`, `…__status`, `…__jobs`, `…__logs`,
-`…__cancel`, `…__retry`, `…__hosts`, `…__images`. The MCP server instructions tell agents to prefer `validate(repo_path)`
+`…__cancel`, `…__retry`, `…__ack_cancel`, `…__hosts`, `…__images`. The MCP server instructions tell agents to
+prefer `validate(repo_path)`
 (`.dispatch/build.json` schema 2 or `.dispatch.toml`, adapters/auto-detected defaults, remote-first,
 `wait=false`) over local builds; `explain(repo_path)` prints the resolved plan; `submit` is the custom-command
 override. CLI parity: `dispatch explain --repo <path>`, `dispatch validate --repo <path>`, `dispatch images`.
 
 Native workers advertise platform labels (`darwin,macos` on macOS; `windows` on Windows via Git Bash) and run
 `dispatch-agent --backend native` (Python 3.9+, no Docker); `needs: ["darwin"]` jobs route to a live macOS
-host and fall back locally only when `where=auto` has no eligible host. See README §Native workers.
+host and fall back locally only when `where=auto` has no eligible host. See
+[README §Hosts, SSH and native workers](../README.md#hosts-ssh-and-native-workers).
 The
 `build-validation` skill (`bootstrap.sh client` installs it to `~/.dsh/skills/`) tells the model when to use them.
 
-Verify: `dsh web --dump-config | grep mcp-dispatch`. New sessions pick up a changed overlay; restart the app if the
-tool names do not appear.
+Verify: `dsh web --dump-config | grep mcp-dispatch`; run `dispatch-mcp --version` and `dispatch doctor`.
+New sessions pick up a changed overlay; restart the app if the tool names do not appear.
 
 ## pi
 
 ```sh
 pi mcp add dispatch -- ~/.local/bin/dispatch-mcp
-pi mcp list          # dispatch: connected, 10 tools
+pi mcp list          # dispatch: connected, 11 tools
 ```
 
 Stored in `~/.pi/agent/mcp.json` (global; `-l` for a project). Tools appear as `dispatch_submit`, `dispatch_status`,
@@ -102,6 +104,10 @@ Host tokens are unrelated to harnesses and rotate with `dispatch host-rotate <na
 
 ## Reload semantics (important)
 
+`dispatch doctor` is the quickest freshness check: it compares the local package/hub versions and reports any
+`dispatch-mcp` process that started before the installed source changed. `dispatch-mcp --version` prints the
+version a new bridge will run.
+
 - Editing `~/.dsh/cordis.patch.yml` is picked up **live**: the loader re-applies the overlay and remounts the MCP
   client, so a fresh agent sees the new tool catalog without restarting the app. Verify with
   `cordis_inspect` → `Config.listConfigs` (`include:mcp-dispatch` present) and a new session/subagent that lists
@@ -127,7 +133,8 @@ In practice, if a harness reports **`MCP connection closed`** or still exposes a
   settings while adding an MCP entry.
 - **pi**: the bridge is launched per session; `pi mcp list` is enough to verify the fresh bridge.
 
-Verification after any bridge restart: `mcp__dispatch__hosts` (DSH) or `dispatch_hosts` (`pi mcp list` tools)
-should return the live ready hosts (stale workers are shown as `stale`), and a submit with
+Verification after any bridge restart: `dispatch doctor` should report `ok: true` with no stale bridges;
+`mcp__dispatch__hosts` (DSH) or `dispatch_hosts` (`pi mcp list` tools) should return the live ready hosts
+(stale workers are shown as `stale`), and a submit with
 `artifacts: ["junit.xml"]` should return `artifacts` + `test_summary` in the job payload (and no internal
 `_placement` field).

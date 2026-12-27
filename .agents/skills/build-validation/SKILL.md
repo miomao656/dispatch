@@ -27,7 +27,8 @@ commands/overrides.
 - For interactive checks under ~5 s, running locally is still fine.
 
 Image examples: Rust/Linux `engine-ci:1.100.1`; Python `python:3.14-slim`; Node `node:24-bookworm`;
-Android `ghcr.io/cirruslabs/android-sdk:36`.
+Android `ghcr.io/cirruslabs/android-sdk:36`, or optional API-37 image `dispatch-android-sdk:37` built from
+`deploy/Dockerfile.android-sdk37` and loaded on the worker.
 
 ## How
 
@@ -37,7 +38,9 @@ Android `ghcr.io/cirruslabs/android-sdk:36`.
    `where=remote`, `wait=false`, `timeout=1800`, `needs=["linux"]`. For a custom build use
    `submit(repo_path, cmd, image, ...)`; `image` may be omitted/`auto`, and `images` lists known defaults.
 2. `status` with the returned id until `state` is `done`, `failed` or `cancelled`. Pass `wait=true` to
-   `validate`/`submit` for a blocking final-job-and-log result on short jobs.
+   `validate`/`submit` when you want a short blocking wait: it uses a 25-second budget (MCP HTTP 30 s),
+   returns the final summary if the job finishes, or the job id to poll while sync/local work continues in a
+   detached `dispatch.follow` helper. Blocking responses do not inline logs; use `logs(job_id)`.
 3. Read the compact result first; `status` returns the full log and timings. A `cache_hit: true` job returns
    the log of the run that populated the cache.
 4. `cancel` to stop work you no longer need; `retry` to re-queue a finished job; `hosts` to check drain state.
@@ -47,6 +50,8 @@ Android `ghcr.io/cirruslabs/android-sdk:36`.
    `~/.config/dispatch/client.env`. `dispatch hosts` shows worker/drain state. Prefer MCP
    `validate(repo_path)` in agent sessions because it needs no image/cmd choices when a `.dispatch.toml` or
    recognized project exists.
+7. Bridge health: run `dispatch-mcp --version` and `dispatch doctor` when MCP tools seem missing, stale, or
+   after an upgrade; start a fresh harness session/reload the bridge if `doctor` flags a stale process.
 
 ## Rules
 

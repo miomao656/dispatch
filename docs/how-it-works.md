@@ -106,6 +106,29 @@ sequenceDiagram
   C->>H: read final job + log
 ```
 
+## Sync, caches and detached waits
+
+- **Sync is client-side.** The client rsyncs (or streams a tar fallback) the working tree straight to the
+  worker's `workspace_root`; the hub never carries source. Sync excludes generated/secret paths
+  (`build`, `.gradle`, `.gradle-user`, `node_modules`, `keystore`, `*.jks`, `local.properties`, and root-level
+  `coverage/` unless it contains tracked source), while nested source packages such as
+  `feature/workshifts/coverage` are kept. The tar fallback uses the same explicit member filter, and
+  `tree_id` hashes staged changes plus untracked (including ignored) files that sync will copy.
+- **Two caches.** The hub's result cache keys a full job identity (tree, command, image, needs, env, services,
+  caches, CPU/memory) and replays successful logs immediately. Worker caches are directories under
+  `cache_root` mounted into the job (Docker) or symlinked into it (native); Gradle projects get a `.gradle-user`
+  cache by default, and Cargo examples use `target=rust-target`. Caches are per worker and LRU-pruned only
+  while idle.
+- **Bounded MCP waits.** `submit`/`validate` default to `wait=false`. With `wait=true`, the bridge starts a
+  detached `dispatch.follow` helper and waits up to a 25-second budget (HTTP 30 s); it returns the final
+  summary if the job finishes, otherwise the submitted job id while sync/local follow-up keeps running. The
+  helper survives the bridge, so a long local build is not lost if the harness bridge exits. `where=auto`
+  with `wait=true` is placed as `remote` so a bounded wait does not become an implicit local build; explicit
+  `where=local` runs in the detached helper.
+- **Freshness checks.** `dispatch doctor` compares local/hub versions and flags long-lived `dispatch-mcp`
+  bridge processes that predate the installed source. `dispatch --version` / `dispatch-mcp --version` print
+  the versions on each side.
+
 ## Plain-English state guide
 
 | State | What it means | What to do |

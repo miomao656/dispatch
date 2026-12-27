@@ -13,10 +13,10 @@ bridge, a dashboard, and an embeddable library. Read this before changing anythi
 | `dispatch/store.py` | SQLite schema, atomic claims, migrations, host/job CRUD |
 | `dispatch/runner.py` | shared submit → sync → wait orchestration (CLI + MCP use it) |
 | `dispatch/cli.py` | `dispatch` command line |
-| `dispatch/mcp.py` | MCP stdio server (`submit/status/cancel/retry/hosts`) |
+| `dispatch/mcp.py` | MCP stdio server (`validate/explain/submit/status/jobs/logs/cancel/retry/ack_cancel/hosts/images`) |
 | `dispatch/web/index.html` | dashboard (no build step) |
 | `tests/` | pytest suite, coverage gate |
-| `USE-CASES.md` | the supported contract: 90 rows, each mapped to a proving test |
+| `USE-CASES.md` | the supported contract: 91 rows, each mapped to a proving test |
 | `.agents/` | rules, skills and commands for coding agents working in this repo |
 | `deploy/`, `bootstrap.sh` | per-role installation |
 

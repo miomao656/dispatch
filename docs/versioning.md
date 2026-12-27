@@ -24,6 +24,15 @@ optional `wait_seconds`, `repo_path` in job metadata/filters, server-side `jobs`
 additional job-summary hints, and MCP `isError` on failed calls. These are additive except that blocking MCP
 responses no longer inline `logs`; use `logs(job_id, tail=...)`.
 
+2.2.0 adds build-plan `env` and Docker `services` sidecars with readiness/health probes and aggregate
+CPU/memory budgets. 2.3.0 adds service-aware placement, retry generations/preflight cleanup, public sidecar
+observability, `ack_cancel`, and `--service` CLI flags. 2.4.x fixes sync/cache/placement issues, adds a
+friendly dashboard with the Job log / events card at the top, `dispatch doctor`/`--version`, default Gradle
+`.gradle-user` caching, and detached MCP follow-up execution: `wait=true` waits up to 25 s (MCP HTTP 30 s)
+and then returns the job id to poll while sync/local work continues in `dispatch.follow`; `where=auto` with
+`wait=true` is placed as `remote`. 2.4.1 adds the optional `deploy/Dockerfile.android-sdk37` worker image
+recipe and refreshes the docs.
+
 ## Not part of the compatibility promise
 
 - Internal Python modules/functions not exported by the CLI, HTTP API or MCP bridge.
@@ -41,3 +50,10 @@ change is documented in `SECURITY.md` or the release notes.
 
 Release notes live in [CHANGELOG.md](../CHANGELOG.md). Patch releases are backward-compatible bug fixes,
 minor releases add backward-compatible behavior, and major releases may change stable interfaces.
+
+| Release | Highlights |
+|---|---|
+| 2.1.x | Modern/legacy MCP support, `wait_seconds`, `jobs`/`logs` tools, `repo_path` filters. |
+| 2.2.0 | Build-plan `env`, Docker `services` sidecars, aggregate CPU/memory budgets. |
+| 2.3.0 | Service-aware placement/health, retry generations, `ack_cancel`, `--service`, artifact retry safety. |
+| 2.4.x | Coverage/tar sync fixes, Gradle cache default, LRU placement, friendlier dashboard, detached MCP wait helper, `doctor`/`--version`, optional Android API-37 image recipe. |

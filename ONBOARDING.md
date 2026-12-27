@@ -1,7 +1,7 @@
 # Onboarding — from zero to a running job
 
-`dispatch` runs build/test jobs on the configured workers and returns the log. There are three tracks; pick the
-one that matches what you need. Every command below is copy-pasteable.
+`dispatch` runs build and test jobs on worker hosts and returns the log. Pick the track that matches what you
+need; every command is copy-pasteable.
 
 ```mermaid
 flowchart TD
@@ -11,16 +11,16 @@ flowchart TD
   Q -->|let a coding agent submit jobs| C[Track C<br/>wire an MCP harness]
 ```
 
-The [diagrams and state guide](docs/how-it-works.md) explains the moving parts and every job state.
+The [diagrams and state guide](docs/how-it-works.md) explains placement, job states, sync and caches.
 
-## Track A — use the existing hub (no server to run)
+## Track A — use the existing hub
 
-You need: the hub URL (`http://hub.example:8129`) and a **client token** (ask the operator or read the dashboard
-env file on the hub).
+You need the hub URL (`http://hub.example:8129`) and a **client token** (ask the operator or read
+`~/.config/dispatch/client.env` on a configured client).
 
 ```sh
-# 1. install the CLI + MCP bridge (pick one)
-uv tool install "git+https://github.com/miomao656/dispatch@v2.1.0"
+# 1. install the client CLI + MCP bridge (pick one)
+uv tool install "git+https://github.com/miomao656/dispatch@v2.4.1"
 # or from a checkout:  ./bootstrap.sh client
 
 # 2. point it at the hub
@@ -28,22 +28,25 @@ export DISPATCH_URL=http://hub.example:8129
 export DISPATCH_TOKEN=<client-token>          # the CLI also accepts --url/--token
 # bootstrap writes these to ~/.config/dispatch/client.env for the MCP bridge
 
-# 3. is anything alive?
-dispatch hosts                                # live workers say "ready"; stale means no recent heartbeat
+# 3. check versions and workers
+dispatch --version
+dispatch doctor                               # local/hub versions match; no stale MCP bridges
+dispatch hosts                                # live workers say "ready"; stale = no recent heartbeat
 
 # 4. run your first job
 dispatch run --repo ~/projects/my-app --image python:3.14-slim -- 'python3 -m pytest -q'
 
-# 5. read a past job
+# 5. read the result later
 dispatch jobs
 dispatch logs <job-id>
 ```
 
-Takes about a minute. Nothing is built or installed on the workers by you.
+Nothing is built or installed on the workers by you. If the project has a `.dispatch/build.json`, use
+`dispatch validate --repo <path>` instead of specifying image and command.
 
 ## Track B — run your own control plane
 
-You need: a box that stays on (the hub role), and at least one build host (the worker role).
+You need an always-on host (the **hub**) and at least one build host (the **worker**).
 
 ```sh
 # on the always-on box
@@ -62,51 +65,71 @@ export DISPATCH_HOST_TOKEN=<host-token>
 ./bootstrap.sh worker
 ```
 
-Verify: `dispatch hosts` lists the worker as `ready`, then run the Track A step 4 first job.
+Verify with `dispatch hosts` (the worker should be `ready`), then run Track A step 4. See
+[deploy/README.md](deploy/README.md) for container, systemd and native-worker templates, worker cache limits,
+and the optional Android API-37 image.
 
 ## Track C — wire an agent harness (MCP)
 
 The bridge is one stdio process (`~/.local/bin/dispatch-mcp`) that reads `~/.config/dispatch/client.env`.
-Tools appear as `submit / status / cancel / retry / hosts`.
+Tools exposed: `validate`, `explain`, `submit`, `status`, `jobs`, `logs`, `cancel`, `retry`, `ack_cancel`,
+`hosts`, `images`.
 
-| harness | command |
+| Harness | Command |
 |---|---|
-| DSH | add `mcp-dispatch` to `~/.dsh/cordis.patch.yml` (stdio → `~/.local/bin/dispatch-mcp`); the `build-validation` skill is installed by `bootstrap.sh client` |
+| DSH | Add `mcp-dispatch` to `~/.dsh/cordis.patch.yml` (stdio → `~/.local/bin/dispatch-mcp`); `bootstrap.sh client` installs the `build-validation` skill |
 | pi | `pi mcp add dispatch -- ~/.local/bin/dispatch-mcp` |
 | opencode | `opencode mcp add dispatch --global -- ~/.local/bin/dispatch-mcp` |
 | anything else | `{"mcpServers": {"dispatch": {"command": "/Users/<you>/.local/bin/dispatch-mcp"}}}` |
 
-Restart a harness session after changing its MCP config; sessions started before the mount keep their old tool list.
+Start a **fresh harness session** after changing MCP config; sessions that started before the mount keep
+their old tool list. Verify the bridge with `dispatch-mcp --version` and `dispatch doctor`; see
+[docs/harness-integration.md](docs/harness-integration.md) for DSH/pi/opencode reload details.
 
-## Verify checklist
-
-| check | expected |
-|---|---|
-| `curl -s $DISPATCH_URL/healthz` | `{"ok": true, "version": "2.1.0"}` |
-| `dispatch hosts` | live workers `ready`; a stopped worker is `stale` (not eligible for placement) |
-| first job | `exit=0 state=done`, log printed, `cache_hit=False` |
-| second identical job | `cache_hit=True` and near-instant |
-| dashboard | `http://<hub>:8129/` loads; paste the client token to see data |
-
-## Troubleshooting
-
-| symptom | fix |
-|---|---|
-| `401 unauthorized` | wrong/missing client token (`DISPATCH_TOKEN` or `--token`) |
-| `dispatch: command not found` | `~/.local/bin` is not on `PATH`; add it or use the venv binary |
-| a worker says `stale` | its VM/agent is stopped or not heartbeating; start it or use another live worker |
-| job stuck in `queued` | a pinned/`--where remote` job is waiting for a busy worker, or the pinned worker is draining. Auto jobs with no eligible worker run locally instead. |
-| job stuck in `pending_sync` | the CLI/bridge could not reach the worker over ssh; run `dispatch run` again verbosely |
-| I can't cancel a `local` job in the dashboard | `local` runs on the requesting device; stop it there. Use `--where remote` when you need hub-managed cancellation. |
-| `Permission denied` inside a job | the synced tree is owned by another uid — sync again with this CLI version |
-| MCP tools missing in a harness | restart the harness session, then re-check `pi mcp list` / `opencode mcp list` |
+Blocking MCP calls (`wait=true`) wait up to 25 seconds and then return the job id to poll while sync/local work
+continues in a detached helper; default `wait=false` is the normal agent workflow.
 
 ## What happens during a job
 
 1. The client hashes the tree and submits a job spec to the hub.
 2. The hub places it on an eligible worker, queues it, or falls back to local execution.
 3. The client syncs the tree **straight to the worker** (never through the hub).
-4. The worker leases the job, runs it, streams the log back, and reports the result.
-5. The result is cached by tree/command/image/labels — the same job again returns instantly.
+4. The worker leases the job, runs it, streams the log through the hub, and reports the result.
+5. The result is cached by tree/command/image/labels/env/services/caches/resources — an identical job replays
+   instantly.
 
 See [How dispatch works](docs/how-it-works.md) for placement and lifecycle diagrams and the full state guide.
+
+## Verify checklist
+
+| Check | Expected |
+|---|---|
+| `curl -s $DISPATCH_URL/healthz` | `{"ok": true, "version": "2.4.1"}` |
+| `dispatch --version` / `dispatch-mcp --version` | `2.4.1` |
+| `dispatch doctor` | exit 0; `hub_matches: true`; `stale_bridges: []` |
+| `dispatch hosts` | live workers `ready`; a stopped worker is `stale` (not eligible) |
+| First job | `exit=0 state=done`, log readable with `dispatch logs`, `cache_hit=False` |
+| Identical job again | `cache_hit=True`, near-instant |
+| Dashboard | `http://<hub>:8129/` loads; paste the client token; Job log / events is at the top |
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| `401 unauthorized` | Wrong/missing client token (`DISPATCH_TOKEN` or `--token`). |
+| `dispatch: command not found` | `~/.local/bin` is not on `PATH`; add it or use the venv binary. |
+| `dispatch doctor` says stale bridge / MCP tools missing | Restart the harness app or open a fresh session; verify `dispatch-mcp --version` and `dispatch doctor`. A long-lived bridge keeps the code it started with. |
+| Worker says `stale` | Its VM/agent is stopped or not heartbeating; start it or use another live worker. |
+| Job stuck in `queued` | A pinned/`--where remote` job is waiting for a busy worker, or the pinned worker is draining. Auto jobs with no eligible worker run locally instead. |
+| Job stuck in `pending_sync` | The CLI/bridge could not reach the worker over SSH; check SSH reachability and run again. |
+| I can't cancel a `local` job in the dashboard | `local` runs on the requesting device; stop it there. Use `--where remote` when you need hub-managed cancellation. |
+| `Permission denied` inside a job | The synced tree is owned by another uid — sync again with the current CLI version. |
+| `dispatch-android-sdk:37` not found | Build it from `deploy/Dockerfile.android-sdk37` and load it on the worker; or use the default `:36` image and install API 37 in setup. |
+
+## Where to go next
+
+- [README.md](README.md) — full command, build-plan, cache and operator reference.
+- [docs/how-it-works.md](docs/how-it-works.md) — placement, lifecycle and state reference.
+- [docs/harness-integration.md](docs/harness-integration.md) — harness wiring and reloads.
+- [deploy/README.md](deploy/README.md) — hub, worker and optional Android image deployment.
+- [USE-CASES.md](USE-CASES.md) — supported behavior and its tests.

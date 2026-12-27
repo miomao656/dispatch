@@ -12,6 +12,13 @@ python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
 The suite enforces the coverage gate and CI runs it on Python 3.9 and 3.13. Keep tests deterministic and use
 the standard library in production code.
 
+The dashboard also has a dependency-free Node DOM-harness test (skipped automatically when `node` is not
+installed):
+
+```sh
+node tests/dashboard_js_test.mjs
+```
+
 ## Changes
 
 - Keep the change focused. Add or update a use case in [USE-CASES.md](USE-CASES.md) for user-visible behaviour
@@ -22,11 +29,13 @@ the standard library in production code.
   fixtures, docs or commits. Use generic examples such as `hub.example`, `worker-a` and `/home/worker`.
 - Update `CHANGELOG.md`, docs and tests in the same change. Behaviour changes should not be hidden in refactors.
 - Never weaken, skip or delete a guard or test to make a change pass.
+- Keep user-facing docs in sync: README, ONBOARDING, deploy/README and the docs index should all describe the
+  same current version and commands. `python -m pytest` includes the repo-asset/docs contract checks.
 
 ## Pull requests
 
 Describe the user-visible effect, the validation commands and their output, and any compatibility or security
-impact. Keep commits focused; see [docs/versioning.md](docs/versioning.md) for what is stable in 1.x.
+impact. Keep commits focused; see [docs/versioning.md](docs/versioning.md) for what is stable in 2.x.
 
 ## Releasing (maintainers)
 

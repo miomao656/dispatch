@@ -1,3 +1,3 @@
 """agentic-task-runner-manager: dispatch build/test jobs to worker hosts."""
 
-__version__ = "2.4.0"
+__version__ = "2.4.1"

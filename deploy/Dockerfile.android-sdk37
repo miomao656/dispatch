@@ -1,0 +1,9 @@
+FROM ghcr.io/cirruslabs/android-sdk:36
+USER root
+RUN yes | /opt/android-sdk-linux/cmdline-tools/latest/bin/sdkmanager \
+        --sdk_root=/opt/android-sdk-linux --licenses >/dev/null 2>&1 || true; \
+    /opt/android-sdk-linux/cmdline-tools/latest/bin/sdkmanager \
+        --sdk_root=/opt/android-sdk-linux --install \
+        "platforms;android-37.0" "build-tools;36.0.0" "platform-tools"; \
+    chmod -R a+rX /opt/android-sdk-linux
+ENV ANDROID_PLATFORM_VERSION=37
