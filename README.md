@@ -115,12 +115,13 @@ MCP tools are `validate`, `explain`, `submit`, `status`, `jobs`, `logs`, `cancel
    after context loss, and `logs(job_id, tail=...)` to read output.
 3. For a custom command or image, use `submit(repo_path, cmd, image, ...)`; `image` may be omitted/`auto`.
    Both `validate` and `submit` default to `wait=false`; pass `wait=true` for a compact final summary on short
-   jobs and optionally `wait_seconds` to bound the block. Remote MCP blocking poll waits use a 25-second
-   budget after submit/sync (MCP HTTP requests time out at 30 seconds), so long remote builds return a job
-   id to poll instead of hitting the harness request timeout; submit/sync itself is not interrupted. With
-   `wait=true`, `where=auto` is placed as `remote` so a bounded wait never turns into an inline local
-   fallback; explicit `where=local` still executes inline because the requester is the executor. Blocking
-   responses do not inline logs; use `logs`.
+   jobs and optionally `wait_seconds` to bound the block. Blocking MCP waits use a 25-second budget and
+   run submit/sync/local follow-up work in a background worker thread of the long-lived bridge process;
+   if the budget expires, the call returns the submitted job id to poll while sync or local execution
+   continues. MCP HTTP requests time out at 30 seconds. With `wait=true`, `where=auto` is placed as
+   `remote` so a bounded wait does not start an implicit local build; explicit `where=local` runs in the
+   bridge's background, so if that bridge exits before a local job finishes, the local job is interrupted.
+   Blocking responses do not inline logs; use `logs`.
 
 The stdio bridge supports both modern MCP (`2026-07-28`: `server/discover`, stateless `_meta`, `resultType`) and
 legacy `initialize` clients through `2025-06-18`. Failed tool calls set MCP `isError` in addition to their JSON
@@ -244,7 +245,8 @@ parity: `dispatch explain --repo <path>`, `dispatch validate --repo <path>` (`--
 The dashboard is `http://<hub>:8129/` (paste the client token). It shows a live connection health pill, summary
 cards that filter by Active/Passed/Failed/Cancelled, text search, an auto-refresh toggle, job progress
 (queued → syncing → ready → running/local → done; lifecycle, not build percentage), elapsed time, logs with
-copy/clear controls, cancel/retry, host load, host drain and host settings. Token inputs are masked with a
+copy/clear controls, cancel/retry, host load, host drain and host settings. The **Job log / events** card is
+pinned at the top of the page so selected logs are immediately visible without scrolling. Token inputs are masked with a
 show/hide toggle; job ids copy on click. Hosts list their **local/remote scope and OS type**; the job host
 column uses OS-labelled remote workers and `local (macOS)`-style labels for local fallback. A worker that misses
 its heartbeat is shown as `stale` and is skipped by placement. A `local` job runs on the requesting device and

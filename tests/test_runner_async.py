@@ -3,6 +3,18 @@ import pytest
 from dispatch import runner
 
 
+def test_run_job_calls_submitted_callback():
+    seen = []
+
+    def http(method, path, body=None):
+        return 202, {"id": "bld-1", "state": "done", "exit_code": 0}
+
+    job, status = runner.run_job(http, "/tmp/r", ["x"], "img", tree=lambda repo: "t",
+                                 on_submitted=seen.append)
+    assert status == 202 and job["id"] == "bld-1"
+    assert seen == [{"id": "bld-1", "state": "done", "exit_code": 0}]
+
+
 def test_blocking_false_returns_immediately_for_running_job():
     calls = []
 

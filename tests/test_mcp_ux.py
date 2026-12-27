@@ -1,5 +1,7 @@
 """MCP harness usability regressions: protocol era, wait budgets, hints and server-side queries."""
 import json
+import threading
+import time
 
 import pytest
 
@@ -145,6 +147,85 @@ def test_mcp_wait_avoids_implicit_local_fallback(monkeypatch):
     mcp.call_tool("submit", {"repo_path": "/tmp/r", "cmd": ["x"], "image": "i",
                              "where": "local", "wait": True}, ok_http())
     assert seen[-1]["where"] == "local"
+
+
+def test_mcp_bounded_wait_returns_while_background_work_continues(monkeypatch):
+    release = threading.Event()
+    finished = threading.Event()
+    monkeypatch.setattr(mcp.profiles, "resolve", lambda repo, **kwargs: dict(PLAN))
+
+    def run_job(http, repo, **kwargs):
+        kwargs["on_submitted"]({"id": "bld-bg", "state": "local", "host": None})
+        release.wait(2)
+        finished.set()
+        return {"id": "bld-bg", "state": "done", "exit_code": 0}, 202
+
+    monkeypatch.setattr(mcp.job_runner, "run_job", run_job)
+    started = time.monotonic()
+    out = mcp.call_tool("submit", {"repo_path": "/tmp/r", "cmd": ["x"], "image": "i",
+                                   "wait": True, "where": "local",
+                                   "wait_seconds": 0.05}, ok_http())
+    elapsed = time.monotonic() - started
+    payload = json.loads(out["content"][0]["text"])["job"]
+    assert payload["id"] == "bld-bg" and payload["state"] == "local"
+    assert elapsed < 1.0 and not finished.is_set()
+    release.set()
+    assert finished.wait(1)
+
+
+def test_mcp_bounded_wait_waits_for_slow_submit(monkeypatch):
+    gate = threading.Event()
+    release = threading.Event()
+    monkeypatch.setattr(mcp.profiles, "resolve", lambda repo, **kwargs: dict(PLAN))
+
+    def run_job(http, repo, **kwargs):
+        gate.wait(2)
+        kwargs["on_submitted"]({"id": "bld-slow", "state": "pending_sync", "host": "w"})
+        release.wait(2)
+        return {"id": "bld-slow", "state": "ready"}, 202
+
+    monkeypatch.setattr(mcp.job_runner, "run_job", run_job)
+    threading.Timer(0.15, gate.set).start()
+    out = mcp.call_tool("submit", {"repo_path": "/tmp/r", "cmd": ["x"], "image": "i",
+                                   "wait": True, "wait_seconds": 0.02}, ok_http())
+    payload = json.loads(out["content"][0]["text"])["job"]
+    assert payload["id"] == "bld-slow" and payload["state"] == "pending_sync"
+    release.set()
+
+
+def test_mcp_bounded_wait_returns_late_completion(monkeypatch):
+    monkeypatch.setattr(mcp.profiles, "resolve", lambda repo, **kwargs: dict(PLAN))
+
+    def slow_job(http, repo, **kwargs):
+        time.sleep(0.1)
+        return {"id": "bld-late", "state": "done", "exit_code": 0}, 202
+
+    monkeypatch.setattr(mcp.job_runner, "run_job", slow_job)
+    out = mcp.call_tool("submit", {"repo_path": "/tmp/r", "cmd": ["x"], "image": "i",
+                                   "wait": True, "wait_seconds": 0.02}, ok_http())
+    payload = json.loads(out["content"][0]["text"])["job"]
+    assert payload["id"] == "bld-late" and payload["state"] == "done"
+
+
+def test_mcp_bounded_wait_propagates_errors(monkeypatch):
+    monkeypatch.setattr(mcp.profiles, "resolve", lambda repo, **kwargs: dict(PLAN))
+
+    def immediate_error(http, repo, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(mcp.job_runner, "run_job", immediate_error)
+    with pytest.raises(RuntimeError, match="boom"):
+        mcp.call_tool("submit", {"repo_path": "/tmp/r", "cmd": ["x"], "image": "i",
+                                 "wait": True, "wait_seconds": 1}, ok_http())
+
+    def delayed_error(http, repo, **kwargs):
+        time.sleep(0.1)
+        raise RuntimeError("late boom")
+
+    monkeypatch.setattr(mcp.job_runner, "run_job", delayed_error)
+    with pytest.raises(RuntimeError, match="late boom"):
+        mcp.call_tool("submit", {"repo_path": "/tmp/r", "cmd": ["x"], "image": "i",
+                                 "wait": True, "wait_seconds": 0.02}, ok_http())
 
 
 def test_summary_hints_and_mcp_error_flags():

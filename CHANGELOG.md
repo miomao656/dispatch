@@ -14,11 +14,11 @@ All notable user-visible changes are recorded here. The format follows
   explicit member list, fixing BSD tar's recursive exclusion semantics), and the tree hash includes ignored
   untracked source that is synced. Root-level coverage output is excluded only when it contains no tracked
   source; tracked root coverage is synced and hashed.
-- Remote MCP `submit`/`validate` blocking poll waits use a 25-second budget after submit/sync and MCP HTTP
-  requests time out at 30 seconds, so long remote builds return a job id to poll instead of hitting the
-  client request timeout and losing the id. Submit/sync itself is not interrupted. `wait=true` with
-  `where=auto` is placed as remote so a bounded wait never turns into an inline local fallback; explicit
-  `where=local` still runs inline because the requester is the executor.
+- MCP `submit`/`validate` blocking waits use a 25-second budget, continue sync/local work in a background
+  worker thread of the long-lived bridge, and return the submitted job id to poll when the budget expires;
+  MCP HTTP requests time out at 30 seconds. `wait=true` with `where=auto` is placed as remote so a bounded
+  wait does not start an implicit local build; explicit `where=local` runs in the bridge's background (if
+  the bridge exits before a local job finishes, that job is interrupted).
 
 ### Added
 
@@ -32,7 +32,7 @@ All notable user-visible changes are recorded here. The format follows
   global planner across eligible workers on heartbeat.
 - A friendlier responsive dashboard: connection health, masked token input, summary filter cards, search,
   auto-refresh toggle, host load, copyable job ids and logs, clear empty/error states, and accessible status
-  controls.
+  controls. The Job log / events card is now at the top of the dashboard.
 
 ## [2.3.0] — 2026-12-23
 

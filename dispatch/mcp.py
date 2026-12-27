@@ -3,6 +3,7 @@ import json
 import math
 import os
 import sys
+import threading
 from urllib.parse import urlencode
 
 from . import __version__
@@ -27,10 +28,10 @@ INSTRUCTIONS = (
     "validate and submit return after submit/sync by default (wait=false). Poll status(job_id) or "
     "jobs(limit=..., repo=..., state=..., host=...) for compact summaries, and read logs(job_id, tail=...) "
     "only when needed. Pass wait=true for a blocking final summary on short jobs; optionally bound it "
-    "with wait_seconds. Remote MCP blocking poll waits default to a 25-second budget after submit/sync so "
-    "long remote jobs return a job id to poll; submit/sync itself is not interrupted. With wait=true, "
-    "where=auto is placed as remote so a bounded wait never turns into an inline local run; explicit "
-    "where=local still executes inline. "
+    "with wait_seconds. Blocking MCP waits use a 25-second budget; sync and local execution continue in a "
+    "background worker thread while the call returns the job id to poll. With wait=true, where=auto is "
+    "placed as remote so a bounded wait does not start an implicit local run; explicit where=local runs "
+    "in the background of this bridge process. "
     "submit accepts custom cmd/image; image defaults to auto-detection. macOS-only work (xcodebuild, "
     "iOS, CoreAudio/VST3/AU) can use a registered native macOS worker with needs=['darwin'] "
     "(image ignored); with no eligible host, where=auto falls back to local execution, while "
@@ -52,9 +53,9 @@ TOOLS = [
           "(wait=false); set wait=true for a compact final summary. `host` "
           "prefers that worker while healthy; a stale/offline pin falls back to a live "
           "worker or local execution. Auto falls back to local when no worker can take "
-          "the job; `where=remote` queues instead. Remote blocking poll waits use a 25-second budget "
-          "after submit/sync; with wait=true, where=auto is treated as remote (explicit where=local "
-          "still executes inline). "
+          "the job; `where=remote` queues instead. Blocking waits use a 25-second budget and continue "
+          "sync/local work in the background while returning a job id to poll; with wait=true, where=auto "
+          "is treated as remote (explicit where=local runs in this bridge process's background). "
           "Supports `artifacts` globs (JUnit "
           "summary), `idempotency_key`, `cpus` and `memory_mb`.",
           {"repo_path": {"type": "string"},
@@ -79,8 +80,8 @@ TOOLS = [
           "Validate a repository using .dispatch.toml or auto-detected defaults. Defaults: "
           "where=remote, wait=false (returns the queued job for status polling), needs=[linux], "
           "timeout=1800s. Use wait=true for a compact final summary. Supports idempotency_key. "
-          "Remote blocking poll waits use a 25-second budget after submit/sync; wait=true with where=auto "
-          "is placed remotely instead of falling back locally. "
+          "Blocking waits use a 25-second budget and continue sync/local work in the background; wait=true "
+          "with where=auto is placed remotely instead of falling back locally. "
           "Overrides cmd/image/where/host/"
           "timeout_s/caches/cpus/memory_mb/artifacts.",
           {"repo_path": {"type": "string"},
@@ -183,6 +184,49 @@ def _job_summary(job):
     return out
 
 
+def _run_bounded(run_job, args, kwargs, wait_seconds):
+    """Run a blocking submit with a bounded wait, continuing in the background.
+
+    The hub submission and follow work run in a daemon thread. If the wait
+    budget expires, return the last submitted job snapshot while the thread
+    finishes sync/local execution and posts results. For remote jobs the
+    thread only needs to complete sync; for local jobs it must finish the
+    inline local command because the requester is the executor.
+    """
+    if not kwargs.get("blocking") or wait_seconds is None:
+        return run_job(*args, **kwargs)
+    submitted = {}
+    submitted_event = threading.Event()
+    result = {}
+    done = threading.Event()
+
+    def on_submitted(job):
+        submitted.update(job)
+        submitted_event.set()
+
+    def target():
+        try:
+            result["value"] = run_job(*args, **dict(kwargs, on_submitted=on_submitted))
+        except BaseException as exc:
+            result["error"] = exc
+        finally:
+            done.set()
+
+    threading.Thread(target=target, daemon=True).start()
+    if done.wait(timeout=float(wait_seconds)):
+        if "error" in result:
+            raise result["error"]
+        return result["value"]
+    while not submitted_event.wait(timeout=0.05):
+        if done.is_set():
+            break
+    if done.is_set():
+        if "error" in result:
+            raise result["error"]
+        return result["value"]
+    return submitted, 202
+
+
 def call_tool(name, arguments, http):
     if not isinstance(arguments, dict):
         raise ValueError("arguments must be an object")
@@ -228,23 +272,26 @@ def call_tool(name, arguments, http):
             resolved["where"] = "remote"
         if name == "explain":
             return _text({"plan": profiles.redact_plan(resolved)})
-        job, code = job_runner.run_job(
-            http, repo_path,
-            cmd=resolved["cmd"],
-            image=resolved["image"],
-            needs=resolved["needs"],
-            where=resolved["where"],
-            caches=resolved["caches"],
-            artifacts=resolved["artifacts"],
-            idempotency_key=args.get("idempotency_key"),
-            cpus=resolved["cpus"],
-            memory_mb=resolved["memory_mb"],
-            env=resolved.get("env", {}),
-            services=resolved.get("services", []),
-            timeout=int(resolved["timeout"]),
-            host=resolved["host"],
-            blocking=wait,
-            wait_seconds=None if wait_seconds is None else float(wait_seconds))
+        run_kwargs = {
+            "cmd": resolved["cmd"],
+            "image": resolved["image"],
+            "needs": resolved["needs"],
+            "where": resolved["where"],
+            "caches": resolved["caches"],
+            "artifacts": resolved["artifacts"],
+            "idempotency_key": args.get("idempotency_key"),
+            "cpus": resolved["cpus"],
+            "memory_mb": resolved["memory_mb"],
+            "env": resolved.get("env", {}),
+            "services": resolved.get("services", []),
+            "timeout": int(resolved["timeout"]),
+            "host": resolved["host"],
+            "blocking": wait,
+            "wait_seconds": None if wait_seconds is None else float(wait_seconds),
+        }
+        job, code = _run_bounded(
+            job_runner.run_job, (http, repo_path), run_kwargs,
+            None if wait_seconds is None else float(wait_seconds))
         return _text({"status": code, "job": _job_summary(job)},
                      is_error=code >= 400 or not isinstance(job, dict))
     if name == "status":

@@ -209,6 +209,20 @@
   <button class="btn primary" id="refreshNow" type="button">Refresh</button>
 </header>
 <main>
+  <section class="panel log-panel" aria-labelledby="logTitle">
+    <div class="panel-head">
+      <div>
+        <h2 id="logTitle">Job log / events <span id="logJob" class="muted" style="text-transform:none;letter-spacing:0;font-weight:500"></span></h2>
+        <p class="hint">Choose “Logs” on a job to inspect its output. The selected log refreshes with the dashboard.</p>
+      </div>
+      <div class="toolbar">
+        <button class="btn small" id="copyLog" type="button" disabled>Copy log</button>
+        <button class="btn small" id="clearLog" type="button">Clear</button>
+      </div>
+    </div>
+    <pre id="log" tabindex="0" aria-live="polite">Select a job and choose “Logs” to inspect its output.</pre>
+  </section>
+
   <section class="stats" aria-label="Queue overview">
     <button type="button" class="stat" data-filter="all" aria-pressed="true">
       <span class="stat-label"><i class="dot"></i>All jobs</span><b id="stat-all">0</b>
@@ -251,8 +265,7 @@
     </div>
   </section>
 
-  <div class="lower">
-    <section class="panel" aria-labelledby="hostsTitle">
+  <section class="panel" aria-labelledby="hostsTitle">
       <div class="panel-head">
         <div><h2 id="hostsTitle">Hosts</h2><p class="hint" id="hostSummary">Loading workers…</p></div>
       </div>
@@ -280,22 +293,7 @@
         </div>
       </details>
       <div id="token" role="status" aria-live="polite"></div>
-    </section>
-
-    <section class="panel" aria-labelledby="logTitle">
-      <div class="panel-head">
-        <div>
-          <h2 id="logTitle">Job log / events <span id="logJob" class="muted" style="text-transform:none;letter-spacing:0;font-weight:500"></span></h2>
-          <p class="hint">Choose “Logs” on a job to inspect its output. The selected log refreshes with the dashboard.</p>
-        </div>
-        <div class="toolbar">
-          <button class="btn small" id="copyLog" type="button" disabled>Copy log</button>
-          <button class="btn small" id="clearLog" type="button">Clear</button>
-        </div>
-      </div>
-      <pre id="log" tabindex="0" aria-live="polite">Select a job and choose “Logs” to inspect its output.</pre>
-    </section>
-  </div>
+  </section>
 </main>
 <div id="notice" role="status" aria-live="polite"></div>
 <script>

@@ -235,7 +235,7 @@ def run_job(http, repo, cmd, image, needs=(), where="auto", caches=(), timeout=6
             host=None, sync=None, wait=None, local_runner=None, tree=None,
             clock=time.time, sleep=time.sleep, artifacts=(), idempotency_key=None,
             cpus=None, memory_mb=None, blocking=True, wait_seconds=None, env=None,
-            services=None):
+            services=None, on_submitted=None):
     """Submit, sync if needed, wait, and return (job, http_status)."""
     spec = {
         "repo": os.path.basename(repo.rstrip("/")),
@@ -263,6 +263,8 @@ def run_job(http, repo, cmd, image, needs=(), where="auto", caches=(), timeout=6
     if services:
         spec["services"] = list(services)
     status, job = http("POST", "/v1/jobs", spec)
+    if status == 202 and on_submitted is not None and isinstance(job, dict):
+        on_submitted(dict(job))
     if status != 202:
         return job, status
     if job.get("cache_hit") or job.get("state") in ("done", "failed", "cancelled"):

@@ -55,6 +55,8 @@ def test_dashboard_progress_elapsed_and_sort_controls(http_call):
         "hostOsLabel", "h.scope", "h.os",
     ):
         assert needle in html, needle
+    assert (html.index('id="logTitle"') < html.index('class="stats"')
+            < html.index('id="jobsTitle"'))
 
 
 def test_dashboard_friendly_controls_and_responsive_layout(http_call):
