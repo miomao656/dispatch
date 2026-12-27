@@ -12,10 +12,13 @@ All notable user-visible changes are recorded here. The format follows
   output is excluded (the previous rules excluded every directory with that name, including Kotlin/Java
   feature packages). Source files survive both rsync and tar fallback syncs (the tar fallback now uses an
   explicit member list, fixing BSD tar's recursive exclusion semantics), and the tree hash includes ignored
-  untracked source that is synced while excluding root-level coverage output from git status/diffs.
-- Remote MCP `submit`/`validate` blocking poll waits use a 25-second budget after submit/sync, so long remote
-  builds return a job id to poll instead of hitting the client request timeout and losing the id. Submit/sync
-  itself is not interrupted and local-fallback jobs still run inline because the requester is the executor.
+  untracked source that is synced. Root-level coverage output is excluded only when it contains no tracked
+  source; tracked root coverage is synced and hashed.
+- Remote MCP `submit`/`validate` blocking poll waits use a 25-second budget after submit/sync and MCP HTTP
+  requests time out at 30 seconds, so long remote builds return a job id to poll instead of hitting the
+  client request timeout and losing the id. Submit/sync itself is not interrupted. `wait=true` with
+  `where=auto` is placed as remote so a bounded wait never turns into an inline local fallback; explicit
+  `where=local` still runs inline because the requester is the executor.
 
 ### Added
 
@@ -25,7 +28,8 @@ All notable user-visible changes are recorded here. The format follows
   downloads across jobs.
 - Least-recently-used worker tie-breaking in placement, so equally loaded workers rotate instead of always
   sending sequential/burst auto jobs to the alphabetically first host; submit placement is serialized so
-  concurrent submissions cannot reuse one stale placement snapshot.
+  concurrent submissions cannot reuse one stale placement snapshot, and queued assignment now uses the same
+  global planner across eligible workers on heartbeat.
 - A friendlier responsive dashboard: connection health, masked token input, summary filter cards, search,
   auto-refresh toggle, host load, copyable job ids and logs, clear empty/error states, and accessible status
   controls.

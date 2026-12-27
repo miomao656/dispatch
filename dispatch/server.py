@@ -720,49 +720,58 @@ class Manager:
                 if (job["host"] == host_name and job["state"] == "cancelled"
                         and job.get("cancel_ack", 1) != 1 and job["id"] not in running_set):
                     self.store.update_job(job["id"], cancel_ack=1)
-            self._assign_queued(host, now)
+            self._assign_queued(now)
             try:
                 lease = self._lease(host, now)
             except ArtifactCleanupError as exc:
                 return None, 409, {"error": str(exc)}
             return {"lease": lease, "cancel": cancels}, 200, None
 
-    def _assign_queued(self, host, now):
+    def _assign_queued(self, now):
         with self._placement_lock:
-            self._assign_queued_locked(host, now)
+            self._assign_queued_locked(now)
 
-    def _assign_queued_locked(self, host, now):
-        if host["status"] != "ready":
+    def _assign_queued_locked(self, now):
+        hosts = self.store.list_hosts()
+        live_hosts = [host for host in hosts
+                      if scheduler.host_active(host, now, self.cfg["staleness"])]
+        if not live_hosts:
             return
         jobs = self.store.list_jobs()
-        reported_running = _host_running(host)
-        load = sum(1 for job in jobs if job["host"] == host["name"]
-                   and job["state"] in ("running", "ready", "pending_sync"))
-        busy = scheduler.repo_busy(jobs, host["name"])
-        for job in jobs:
-            if job["state"] != "queued":
-                continue
-            if job["id"] in reported_running:
-                continue
+        queued = [job for job in jobs if job["state"] == "queued"]
+        if not queued:
+            return
+        load = {host["name"]: sum(
+            1 for job in jobs if job["host"] == host["name"]
+            and job["state"] in ("running", "ready", "pending_sync"))
+            for host in hosts}
+        busy = {host["name"]: scheduler.repo_busy(jobs, host["name"]) for host in hosts}
+        last_used = _last_used_by_host(jobs)
+        reported = {host["name"]: _host_running(host) for host in live_hosts}
+        stamp = 0
+        for job in queued:
             spec = {"needs": json.loads(job["needs"] or "[]"),
                     "where": job["requested"] or "auto", "repo": job["repo"],
                     "host": job["requested_host"] or "",
                     "services": bool(json.loads(job.get("services") or "[]")),
                     "generation": int(job.get("generation") or 1)}
-            if not scheduler.host_eligible(host, spec, load, now, self.cfg["staleness"]):
+            candidates = [host for host in live_hosts
+                          if job["id"] not in reported.get(host["name"], ())]
+            chosen = scheduler.pick_host(
+                candidates, spec, load, now, self.cfg["staleness"], busy,
+                last_used=last_used)
+            if not chosen:
                 continue
-            if job["repo"] in busy:
-                continue
-            root = (host.get("workspace_root") or self.cfg["workspace_root"]).rstrip("/")
+            root = (chosen.get("workspace_root") or self.cfg["workspace_root"]).rstrip("/")
             workspace = "%s/%s" % (root, job["id"])
-            ssh_host = host.get("ssh_host") or host["name"]
-            if not self.store.assign_queued(job["id"], host["name"], workspace, now,
+            ssh_host = chosen.get("ssh_host") or chosen["name"]
+            if not self.store.assign_queued(job["id"], chosen["name"], workspace, now,
                                             ssh_host):
                 continue
-            load += 1
-            busy.add(job["repo"])
-            if load >= int(host["slots"]):
-                return
+            load[chosen["name"]] += 1
+            busy[chosen["name"]].add(job["repo"])
+            stamp += 1
+            last_used[chosen["name"]] = now + stamp * 1e-6
 
     def _lease(self, host, now):
         if host["status"] != "ready":

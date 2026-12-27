@@ -125,6 +125,28 @@ def test_mcp_wait_seconds_are_capped(monkeypatch):
     assert seen[-1]["wait_seconds"] == 5.0
 
 
+def test_mcp_wait_avoids_implicit_local_fallback(monkeypatch):
+    seen = []
+
+    def resolve(repo, **kwargs):
+        return dict(PLAN, where=kwargs.get("where") or "auto")
+
+    monkeypatch.setattr(mcp.profiles, "resolve", resolve)
+    monkeypatch.setattr(
+        mcp.job_runner, "run_job",
+        lambda http, repo, **kwargs: (seen.append(kwargs) or
+                                      ({"id": "bld-1", "state": "queued"}, 202)))
+    mcp.call_tool("submit", {"repo_path": "/tmp/r", "cmd": ["x"], "image": "i",
+                             "wait": True}, ok_http())
+    assert seen[-1]["where"] == "remote"
+    mcp.call_tool("submit", {"repo_path": "/tmp/r", "cmd": ["x"], "image": "i",
+                             "wait": False}, ok_http())
+    assert seen[-1]["where"] == "auto"
+    mcp.call_tool("submit", {"repo_path": "/tmp/r", "cmd": ["x"], "image": "i",
+                             "where": "local", "wait": True}, ok_http())
+    assert seen[-1]["where"] == "local"
+
+
 def test_summary_hints_and_mcp_error_flags():
     queued = mcp._job_summary({"id": "q", "state": "queued"})
     assert queued["placement"] == "queue" and queued["cancellable"] is True

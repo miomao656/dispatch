@@ -98,11 +98,15 @@ def test_tree_id_hashes_ignored_nested_coverage_source(tmp_path):
     git("config", "user.email", "a@b.c")
     git("config", "user.name", "a")
     (repo / ".gitignore").write_text("coverage/\n*.tmp\n")
-    (repo / "coverage").mkdir()
-    (repo / "coverage" / "tracked.txt").write_text("root v1")
     git("add", ".gitignore")
-    git("add", "-f", "coverage/tracked.txt")
     git("commit", "-qm", "init")
+
+    (repo / "coverage").mkdir()
+    root_output = repo / "coverage" / "lcov.info"
+    root_output.write_text("root v1")
+    root_baseline = cli.tree_id(str(repo))
+    root_output.write_text("root v2")
+    assert cli.tree_id(str(repo)) == root_baseline
 
     nested = repo / "feature" / "coverage"
     nested.mkdir(parents=True)
@@ -112,13 +116,49 @@ def test_tree_id_hashes_ignored_nested_coverage_source(tmp_path):
     source.write_text("two")
     assert cli.tree_id(str(repo)) != one
 
-    # Tracked root coverage output is excluded from sync and tree identity,
-    # while ignored scratch files outside excluded names are synced and hashed.
+    # Ignored scratch files outside excluded names are synced and therefore hashed.
     baseline = cli.tree_id(str(repo))
-    (repo / "coverage" / "tracked.txt").write_text("root v2")
-    assert cli.tree_id(str(repo)) == baseline
     (repo / "scratch.tmp").write_text("scratch")
     assert cli.tree_id(str(repo)) != baseline
+
+
+def test_tracked_root_coverage_is_synced_and_hashed(monkeypatch, tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "coverage").mkdir()
+    source = repo / "coverage" / "Source.kt"
+    source.write_text("one")
+
+    def git(*args):
+        subprocess.run(["git", "-C", str(repo)] + list(args), check=True,
+                       capture_output=True, text=True)
+
+    git("init", "-q")
+    git("config", "user.email", "a@b.c")
+    git("config", "user.name", "a")
+    (repo / ".gitignore").write_text("coverage/\n")
+    git("add", ".gitignore")
+    git("add", "-f", "coverage/Source.kt")
+    git("commit", "-qm", "init")
+
+    one = cli.tree_id(str(repo))
+    source.write_text("two")
+    assert cli.tree_id(str(repo)) != one
+    assert "coverage/Source.kt" in runner_mod._sync_paths(str(repo))
+
+    fake, calls = _fake_subprocess()
+    real_run = runner_mod.subprocess.run
+
+    def git_aware_fake(cmd, **kwargs):
+        if isinstance(cmd, list) and cmd and cmd[0] == "git":
+            return real_run(cmd, **kwargs)
+        return fake(cmd, **kwargs)
+
+    monkeypatch.setattr(runner_mod.subprocess, "run", git_aware_fake)
+    assert cli.sync_tree(str(repo), "worker-c", "/ws/job") == "123 B"
+    rsync = next(c for c in calls if isinstance(c, list) and c[0] == "rsync")
+    pairs = list(zip(rsync, rsync[1:]))
+    assert ("--exclude", "/coverage") not in pairs
 
 
 def test_shell_command_preserves_argv_boundaries():

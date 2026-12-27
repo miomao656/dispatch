@@ -15,6 +15,7 @@ LEGACY_PROTOCOL = "2025-06-18"
 LEGACY = ("2025-06-18", "2025-03-26", "2024-11-05")
 SUPPORTED = (PROTOCOL,) + LEGACY
 MCP_WAIT_SECONDS_MAX = 25.0
+MCP_HTTP_TIMEOUT = 30.0
 PROTOCOL_META = "io.modelcontextprotocol/protocolVersion"
 CAPS_META = "io.modelcontextprotocol/clientCapabilities"
 SERVER_INFO_META = "io.modelcontextprotocol/serverInfo"
@@ -27,8 +28,9 @@ INSTRUCTIONS = (
     "jobs(limit=..., repo=..., state=..., host=...) for compact summaries, and read logs(job_id, tail=...) "
     "only when needed. Pass wait=true for a blocking final summary on short jobs; optionally bound it "
     "with wait_seconds. Remote MCP blocking poll waits default to a 25-second budget after submit/sync so "
-    "long remote jobs return a job id to poll; submit/sync itself is not interrupted and local-fallback "
-    "jobs still execute inline. "
+    "long remote jobs return a job id to poll; submit/sync itself is not interrupted. With wait=true, "
+    "where=auto is placed as remote so a bounded wait never turns into an inline local run; explicit "
+    "where=local still executes inline. "
     "submit accepts custom cmd/image; image defaults to auto-detection. macOS-only work (xcodebuild, "
     "iOS, CoreAudio/VST3/AU) can use a registered native macOS worker with needs=['darwin'] "
     "(image ignored); with no eligible host, where=auto falls back to local execution, while "
@@ -51,7 +53,8 @@ TOOLS = [
           "prefers that worker while healthy; a stale/offline pin falls back to a live "
           "worker or local execution. Auto falls back to local when no worker can take "
           "the job; `where=remote` queues instead. Remote blocking poll waits use a 25-second budget "
-          "after submit/sync (local fallback executes inline). "
+          "after submit/sync; with wait=true, where=auto is treated as remote (explicit where=local "
+          "still executes inline). "
           "Supports `artifacts` globs (JUnit "
           "summary), `idempotency_key`, `cpus` and `memory_mb`.",
           {"repo_path": {"type": "string"},
@@ -76,7 +79,8 @@ TOOLS = [
           "Validate a repository using .dispatch.toml or auto-detected defaults. Defaults: "
           "where=remote, wait=false (returns the queued job for status polling), needs=[linux], "
           "timeout=1800s. Use wait=true for a compact final summary. Supports idempotency_key. "
-          "Remote blocking poll waits use a 25-second budget after submit/sync; local fallback runs inline. "
+          "Remote blocking poll waits use a 25-second budget after submit/sync; wait=true with where=auto "
+          "is placed remotely instead of falling back locally. "
           "Overrides cmd/image/where/host/"
           "timeout_s/caches/cpus/memory_mb/artifacts.",
           {"repo_path": {"type": "string"},
@@ -219,6 +223,9 @@ def call_tool(name, arguments, http):
             default_timeout=1800 if validate else 600,
             default_needs=["linux"] if validate else (),
         )
+        if wait and resolved.get("where") == "auto":
+            # Keep a bounded wait from turning into an inline local build.
+            resolved["where"] = "remote"
         if name == "explain":
             return _text({"plan": profiles.redact_plan(resolved)})
         job, code = job_runner.run_job(
@@ -464,7 +471,7 @@ def serve(stdin=None, stdout=None, http=None):
     base = os.environ.get("DISPATCH_URL", "http://127.0.0.1:8129").rstrip("/")
     token = os.environ.get("DISPATCH_TOKEN", "")
     http = http or (lambda method, path, body=None: http_json(
-        method, base + path, body, token))
+        method, base + path, body, token, timeout=MCP_HTTP_TIMEOUT))
     for line in stdin:
         line = line.strip()
         if not line:

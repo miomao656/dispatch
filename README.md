@@ -82,7 +82,8 @@ queue instead. `--host NAME` prefers that worker: a live but busy or draining pi
 stale/offline pin falls through to another live worker or local fallback. One repository runs at most once per
 worker at a time. Among equally loaded compatible workers eligible at submit or reroute time, the
 least-recently-used one wins, so sequential or burst auto jobs rotate across available workers instead of always
-taking the alphabetically first host (queued work is claimed by the first eligible worker heartbeat). Jobs with
+taking the alphabetically first host. Queued jobs use the same least-load/least-recently-used planner whenever
+a worker heartbeat makes eligible capacity available. Jobs with
 `services` are Docker-only: `where=local` is rejected with `services require a Docker
 worker`, and `where=auto` queues when no eligible Docker worker is available instead of falling back to a native
 worker or the requester. See [How dispatch works](docs/how-it-works.md) for placement, lifecycle and state diagrams.
@@ -115,9 +116,11 @@ MCP tools are `validate`, `explain`, `submit`, `status`, `jobs`, `logs`, `cancel
 3. For a custom command or image, use `submit(repo_path, cmd, image, ...)`; `image` may be omitted/`auto`.
    Both `validate` and `submit` default to `wait=false`; pass `wait=true` for a compact final summary on short
    jobs and optionally `wait_seconds` to bound the block. Remote MCP blocking poll waits use a 25-second
-   budget after submit/sync, so long remote builds return a job id to poll instead of hitting the harness
-   request timeout; submit/sync itself is not interrupted and local-fallback jobs still execute inline
-   because the requester is the executor. Blocking responses do not inline logs; use `logs`.
+   budget after submit/sync (MCP HTTP requests time out at 30 seconds), so long remote builds return a job
+   id to poll instead of hitting the harness request timeout; submit/sync itself is not interrupted. With
+   `wait=true`, `where=auto` is placed as `remote` so a bounded wait never turns into an inline local
+   fallback; explicit `where=local` still executes inline because the requester is the executor. Blocking
+   responses do not inline logs; use `logs`.
 
 The stdio bridge supports both modern MCP (`2026-07-28`: `server/discover`, stateless `_meta`, `resultType`) and
 legacy `initialize` clients through `2025-06-18`. Failed tool calls set MCP `isError` in addition to their JSON
@@ -260,11 +263,11 @@ empty `running` list acknowledges cancellation through the normal heartbeat.
 Queued work (`where=remote` or a busy pinned host) becomes `pending_sync` when a worker heartbeats so the client
 still syncs before it runs. Result cache hits are scoped to the repo and bypassed when artifacts are requested;
 the tree hash includes staged and untracked content. Sync excludes generated output and secret files
-(`build`, `.gradle`, `.gradle-user`, `node_modules`, `keystore`, `*.jks`, `local.properties`, and root-level `coverage/`) but
-preserves nested source packages such as `feature/workshifts/coverage`; the tar fallback uses an explicit
-member list built with the same exclusions, and the tree hash includes ignored untracked files that are synced
-while filtering root-level coverage from git status/diffs. A worker is eligible for placement only after its
-first heartbeat.
+(`build`, `.gradle`, `.gradle-user`, `node_modules`, `keystore`, `*.jks`, `local.properties`, and root-level `coverage/`
+unless that directory contains tracked source) but preserves nested source packages such as
+`feature/workshifts/coverage`; the tar fallback uses an explicit member list built with the same exclusions, and
+the tree hash includes ignored untracked files that are synced while matching the same root-coverage rule. A
+worker is eligible for placement only after its first heartbeat.
 
 Public job responses expose sorted `env_keys`, safe sidecar metadata (`name`, `image`, sorted
 `env_keys`), and parsed `service_status` (`name` and validated `state` only); environment values,

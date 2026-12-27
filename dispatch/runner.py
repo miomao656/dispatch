@@ -26,28 +26,50 @@ EXCLUDES = ["node_modules", "target", "build", ".dart_tool", ".gradle", ".venv",
 ROOT_EXCLUDES = ["coverage"]
 
 
-def _excluded_path(name):
+def _excluded_path(name, root_excludes):
     """Whether a relative path is a generated/secret sync exclusion.
 
     ``ROOT_EXCLUDES`` are output directories only at the repository root, so
     tracked source packages such as ``feature/workshifts/coverage`` survive.
     """
     parts = name.split("/")
-    if parts and any(fnmatch.fnmatch(parts[0], pattern) for pattern in ROOT_EXCLUDES):
+    if parts and any(fnmatch.fnmatch(parts[0], pattern) for pattern in root_excludes):
         return True
     return any(fnmatch.fnmatch(part, pattern) for part in parts for pattern in EXCLUDES)
+
+
+def _git(src, *args):
+    try:
+        return subprocess.run(["git", "-C", src] + list(args), capture_output=True,
+                              text=True, timeout=30).stdout
+    except Exception:
+        return ""
+
+
+def _root_excludes(src):
+    """Root output exclusions that do not shadow tracked source."""
+    active = []
+    for name in ROOT_EXCLUDES:
+        tracked = _git(src, "ls-files", "--", name)
+        prefix = name + "/"
+        if any(line == name or line.startswith(prefix)
+               for line in tracked.splitlines()):
+            continue
+        active.append(name)
+    return active
 
 
 def _sync_paths(src):
     """Relative member paths for the tar fallback, using the same exclusions."""
     paths = []
+    root_excludes = _root_excludes(src)
 
     def walk(rel_dir):
         directory = os.path.join(src, rel_dir) if rel_dir else src
         with os.scandir(directory) as entries:
             for entry in entries:
                 rel = entry.name if not rel_dir else rel_dir + "/" + entry.name
-                if _excluded_path(rel):
+                if _excluded_path(rel, root_excludes):
                     continue
                 paths.append(rel)
                 if entry.is_dir(follow_symlinks=False):
@@ -60,20 +82,15 @@ def _sync_paths(src):
 
 def tree_id(path):
     """Stable short hash of the working tree that will be synced."""
-    def git(*args):
-        try:
-            return subprocess.run(["git", "-C", path] + list(args), capture_output=True,
-                                  text=True, timeout=30).stdout
-        except Exception:
-            return ""
-    exclude_paths = [":(exclude)" + name for name in ROOT_EXCLUDES]
-    raw = (git("rev-parse", "HEAD")
-           + git("diff", "HEAD", "--binary", "--", ".", *exclude_paths)
-           + git("status", "--porcelain", "--", ".", *exclude_paths))
+    root_excludes = _root_excludes(path)
+    exclude_paths = [":(exclude)" + name for name in root_excludes]
+    raw = (_git(path, "rev-parse", "HEAD")
+           + _git(path, "diff", "HEAD", "--binary", "--", ".", *exclude_paths)
+           + _git(path, "status", "--porcelain", "--", ".", *exclude_paths))
     digest = hashlib.sha256(raw.encode())
-    untracked = git("ls-files", "--others", "-z")
+    untracked = _git(path, "ls-files", "--others", "-z")
     for name in sorted(filter(None, untracked.split("\0"))):
-        if _excluded_path(name):
+        if _excluded_path(name, root_excludes):
             continue
         digest.update(b"\0" + name.encode())
         try:
@@ -95,7 +112,7 @@ def sync_tree(src, host, workspace):
                "-e", "ssh"]
         for name in EXCLUDES:
             cmd += ["--exclude", name]
-        for name in ROOT_EXCLUDES:
+        for name in _root_excludes(src):
             cmd += ["--exclude", "/" + name]
         cmd += [src.rstrip("/") + "/", "%s:%s/" % (host, workspace)]
         done = subprocess.run(cmd, capture_output=True, text=True)

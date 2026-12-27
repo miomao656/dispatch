@@ -296,6 +296,37 @@ def test_submit_placement_serializes_and_rotates(manager, monkeypatch):
     assert sorted(placed) == ["alpha", "beta"]
 
 
+def test_queued_jobs_use_global_lru_placement(http_call, manager):
+    tokens = {}
+    for name, workspace in (("alpha", "/ws-alpha"), ("beta", "/ws-beta")):
+        code, added = http_call("POST", "/v1/hosts", {
+            "name": name, "slots": 2, "labels": ["linux"],
+            "workspace_root": workspace})
+        assert code == 201
+        tokens[name] = added["token"]
+        code, _ = http_call("POST", "/v1/hosts/%s/heartbeat" % name,
+                            {"running": []}, hdr(added["token"]))
+        assert code == 200
+        http_call("POST", "/v1/hosts/%s/drain" % name)
+    for host, stamp in (("alpha", 100.0), ("beta", 50.0)):
+        manager.store.create_job({
+            "id": "bld-seed-" + host, "repo": "seed-" + host,
+            "cmd": '["x"]', "image": "i", "needs": '["linux"]',
+            "tree_id": "seed-" + host, "state": "done", "host": host,
+            "created": stamp, "updated": stamp})
+    code, job = http_call("POST", "/v1/jobs", dict(
+        SPEC, repo="queued-lru", tree_id="queued-lru", where="remote"))
+    assert code == 202 and job["state"] == "queued"
+    for name in ("alpha", "beta"):
+        assert http_call("POST", "/v1/hosts/%s/undrain" % name)[0] == 200
+    assert http_call("POST", "/v1/hosts/alpha/heartbeat",
+                     {"running": []}, hdr(tokens["alpha"]))[0] == 200
+    stored = manager.store.get_job(job["id"])
+    assert stored["state"] == "pending_sync"
+    assert stored["host"] == "beta"
+    assert stored["workspace"] == "/ws-beta/" + job["id"]
+
+
 def test_submit_remote_without_live_workers_queues(http_call):
     code, job = http_call("POST", "/v1/jobs", dict(SPEC, where="remote", tree_id="remote"))
     assert code == 202 and job["state"] == "queued"
