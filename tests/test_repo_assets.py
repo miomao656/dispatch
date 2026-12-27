@@ -46,6 +46,7 @@ def test_bootstrap_wraps_the_cli_with_the_client_env():
     text = (ROOT / "bootstrap.sh").read_text()
     assert 'cat > "$HOME/.local/bin/dispatch" <<CLI' in text
     assert 'exec "$VENV_BIN/dispatch" "\\$@"' in text
+    assert 'exec "$VENV_BIN/python" -m dispatch.mcp "\\$@"' in text
     assert 'ln -sf "$VENV_BIN/dispatch"' not in text
 
 

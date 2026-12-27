@@ -90,7 +90,7 @@ CLI
     cat > "$HOME/.local/bin/dispatch-mcp" <<MCP
 #!/bin/sh
 set -a; . "\$HOME/.config/dispatch/client.env"; set +a
-exec "$VENV_BIN/python" -m dispatch.mcp
+exec "$VENV_BIN/python" -m dispatch.mcp "\$@"
 MCP
     chmod 755 "$HOME/.local/bin/dispatch-mcp"
   else

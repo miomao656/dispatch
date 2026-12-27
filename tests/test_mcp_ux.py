@@ -1,4 +1,5 @@
 """MCP harness usability regressions: protocol era, wait budgets, hints and server-side queries."""
+import io
 import json
 import threading
 import time
@@ -226,6 +227,158 @@ def test_mcp_bounded_wait_propagates_errors(monkeypatch):
     with pytest.raises(RuntimeError, match="late boom"):
         mcp.call_tool("submit", {"repo_path": "/tmp/r", "cmd": ["x"], "image": "i",
                                  "wait": True, "wait_seconds": 0.02}, ok_http())
+
+
+class _FakeStdin:
+    def __init__(self, error=False):
+        self.error = error
+        self.data = ""
+
+    def write(self, value):
+        if self.error:
+            raise BrokenPipeError("closed")
+        self.data += value
+
+    def close(self):
+        pass
+
+
+class _FakeStdout:
+    def __init__(self, lines, before=None, error_after=False):
+        self.lines = [line if isinstance(line, str) else json.dumps(line) + "\n"
+                      for line in lines]
+        self.before = before
+        self.error_after = error_after
+        self.closed = False
+
+    def __iter__(self):
+        if self.before is not None:
+            self.before.wait(0.2)
+        for line in self.lines:
+            yield line
+        if self.error_after:
+            raise OSError("read failed")
+
+    def close(self):
+        self.closed = True
+
+
+class _FakeProc:
+    def __init__(self, lines, before=None, error_after=False, stdin_error=False):
+        self.stdout = _FakeStdout(lines, before, error_after)
+        self.stdin = _FakeStdin(error=stdin_error)
+        self.waited = False
+
+    def wait(self):
+        self.waited = True
+        return 0
+
+
+def _patch_popen(monkeypatch, proc, calls=None):
+    def popen(cmd, **kwargs):
+        if calls is not None:
+            calls.append((cmd, kwargs))
+        return proc
+
+    monkeypatch.setattr(mcp.subprocess, "Popen", popen)
+
+
+def test_detached_wait_returns_result(monkeypatch):
+    proc = _FakeProc([
+        "{bad json\n",
+        {"type": "noise"},
+        {"type": "result", "job": {"id": "bld-r", "state": "done"}, "status": 202},
+    ])
+    calls = []
+    _patch_popen(monkeypatch, proc, calls)
+    result = mcp._run_detached("/repo", {"blocking": True, "cmd": ["x"]}, 1.0)
+    assert result == ({"id": "bld-r", "state": "done"}, 202)
+    assert calls[0][0] == [mcp.sys.executable, "-P", "-m", "dispatch.follow"]
+    assert calls[0][1]["start_new_session"] is True
+    assert json.loads(proc.stdin.data)["repo_path"] == "/repo"
+
+
+def test_detached_wait_returns_submitted_on_timeout(monkeypatch):
+    proc = _FakeProc([{"type": "submitted", "job": {"id": "bld-s", "state": "local"}}])
+    _patch_popen(monkeypatch, proc)
+    result = mcp._run_detached("/repo", {"blocking": True}, 0.05)
+    assert result == ({"id": "bld-s", "state": "local"}, 202)
+
+
+def test_detached_wait_waits_for_slow_submit(monkeypatch):
+    gate = threading.Event()
+    proc = _FakeProc(
+        [{"type": "submitted", "job": {"id": "bld-l", "state": "queued"}}], before=gate)
+    _patch_popen(monkeypatch, proc)
+    threading.Timer(0.05, gate.set).start()
+    result = mcp._run_detached("/repo", {"blocking": True}, 0.01)
+    assert result == ({"id": "bld-l", "state": "queued"}, 202)
+
+
+def test_detached_wait_propagates_error(monkeypatch):
+    proc = _FakeProc([{"type": "error", "error": "boom"}])
+    _patch_popen(monkeypatch, proc)
+    with pytest.raises(RuntimeError, match="boom"):
+        mcp._run_detached("/repo", {"blocking": True}, 1.0)
+
+
+def test_detached_wait_eof_before_submit(monkeypatch):
+    proc = _FakeProc([], error_after=True)
+    _patch_popen(monkeypatch, proc)
+    with pytest.raises(RuntimeError, match="exited before submitting"):
+        mcp._run_detached("/repo", {"blocking": True}, 1.0)
+
+
+def test_detached_wait_submit_timeout_and_late_eof(monkeypatch):
+    monkeypatch.setattr(mcp, "DETACHED_SUBMIT_GRACE", 0.01)
+    gate = threading.Event()
+    proc = _FakeProc([{"type": "submitted", "job": {"id": "x"}}], before=gate)
+    _patch_popen(monkeypatch, proc)
+    with pytest.raises(RuntimeError, match="background submit timed out"):
+        mcp._run_detached("/repo", {"blocking": True}, 0.01)
+
+
+def test_detached_wait_zero_budget_and_late_events(monkeypatch):
+    proc = _FakeProc([{"type": "submitted", "job": {"id": "bld-z", "state": "local"}}])
+    _patch_popen(monkeypatch, proc)
+    assert mcp._run_detached("/repo", {"blocking": True}, 0.0)[0]["id"] == "bld-z"
+
+    monkeypatch.setattr(mcp, "DETACHED_SUBMIT_GRACE", 0.1)
+    gate = threading.Event()
+    proc2 = _FakeProc(
+        [{"type": "result", "job": {"id": "bld-late", "state": "done"}, "status": 202}],
+        before=gate)
+    _patch_popen(monkeypatch, proc2)
+    threading.Timer(0.02, gate.set).start()
+    assert mcp._run_detached("/repo", {"blocking": True}, 0.005)[0]["id"] == "bld-late"
+
+    gate2 = threading.Event()
+    proc3 = _FakeProc([], before=gate2)
+    _patch_popen(monkeypatch, proc3)
+    threading.Timer(0.02, gate2.set).start()
+    with pytest.raises(RuntimeError, match="exited before submitting"):
+        mcp._run_detached("/repo", {"blocking": True}, 0.005)
+
+
+def test_detached_wait_tolerates_closed_stdin(monkeypatch):
+    proc = _FakeProc(
+        [{"type": "result", "job": {"id": "bld-x"}, "status": 202}], stdin_error=True)
+    _patch_popen(monkeypatch, proc)
+    assert mcp._run_detached("/repo", {"blocking": True}, 1.0)[0]["id"] == "bld-x"
+
+
+def test_run_bounded_selects_detached_runner(monkeypatch):
+    seen = {}
+
+    def fake_detached(repo, kwargs, wait):
+        seen.update(repo=repo, kwargs=kwargs, wait=wait)
+        return {"id": "bld-d"}, 202
+
+    monkeypatch.setattr(mcp, "_run_detached", fake_detached)
+    result = mcp._run_bounded(mcp._DEFAULT_RUN_JOB, (object(), "/repo"),
+                              {"blocking": True}, 3.0)
+    assert result == ({"id": "bld-d"}, 202)
+    assert seen == {"repo": "/repo", "kwargs": {"blocking": True}, "wait": 3.0}
 
 
 def test_summary_hints_and_mcp_error_flags():

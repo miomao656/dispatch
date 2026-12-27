@@ -116,12 +116,11 @@ MCP tools are `validate`, `explain`, `submit`, `status`, `jobs`, `logs`, `cancel
 3. For a custom command or image, use `submit(repo_path, cmd, image, ...)`; `image` may be omitted/`auto`.
    Both `validate` and `submit` default to `wait=false`; pass `wait=true` for a compact final summary on short
    jobs and optionally `wait_seconds` to bound the block. Blocking MCP waits use a 25-second budget and
-   run submit/sync/local follow-up work in a background worker thread of the long-lived bridge process;
-   if the budget expires, the call returns the submitted job id to poll while sync or local execution
-   continues. MCP HTTP requests time out at 30 seconds. With `wait=true`, `where=auto` is placed as
-   `remote` so a bounded wait does not start an implicit local build; explicit `where=local` runs in the
-   bridge's background, so if that bridge exits before a local job finishes, the local job is interrupted.
-   Blocking responses do not inline logs; use `logs`.
+   run submit/sync/local follow-up work in a detached `dispatch.follow` helper process, so sync and local
+   execution survive the bridge process; if the budget expires, the call returns the submitted job id to
+   poll while follow work continues. MCP HTTP requests time out at 30 seconds. With `wait=true`,
+   `where=auto` is placed as `remote` so a bounded wait does not start an implicit local build; explicit
+   `where=local` runs in the detached helper. Blocking responses do not inline logs; use `logs`.
 
 The stdio bridge supports both modern MCP (`2026-07-28`: `server/discover`, stateless `_meta`, `resultType`) and
 legacy `initialize` clients through `2025-06-18`. Failed tool calls set MCP `isError` in addition to their JSON

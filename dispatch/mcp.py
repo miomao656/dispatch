@@ -2,8 +2,11 @@
 import json
 import math
 import os
+import queue
+import subprocess
 import sys
 import threading
+import time
 from urllib.parse import urlencode
 
 from . import __version__
@@ -17,6 +20,8 @@ LEGACY = ("2025-06-18", "2025-03-26", "2024-11-05")
 SUPPORTED = (PROTOCOL,) + LEGACY
 MCP_WAIT_SECONDS_MAX = 25.0
 MCP_HTTP_TIMEOUT = 30.0
+DETACHED_SUBMIT_GRACE = 35.0
+_DEFAULT_RUN_JOB = job_runner.run_job
 PROTOCOL_META = "io.modelcontextprotocol/protocolVersion"
 CAPS_META = "io.modelcontextprotocol/clientCapabilities"
 SERVER_INFO_META = "io.modelcontextprotocol/serverInfo"
@@ -29,9 +34,9 @@ INSTRUCTIONS = (
     "jobs(limit=..., repo=..., state=..., host=...) for compact summaries, and read logs(job_id, tail=...) "
     "only when needed. Pass wait=true for a blocking final summary on short jobs; optionally bound it "
     "with wait_seconds. Blocking MCP waits use a 25-second budget; sync and local execution continue in a "
-    "background worker thread while the call returns the job id to poll. With wait=true, where=auto is "
+    "detached helper process while the call returns the job id to poll. With wait=true, where=auto is "
     "placed as remote so a bounded wait does not start an implicit local run; explicit where=local runs "
-    "in the background of this bridge process. "
+    "in the detached helper process. "
     "submit accepts custom cmd/image; image defaults to auto-detection. macOS-only work (xcodebuild, "
     "iOS, CoreAudio/VST3/AU) can use a registered native macOS worker with needs=['darwin'] "
     "(image ignored); with no eligible host, where=auto falls back to local execution, while "
@@ -54,8 +59,8 @@ TOOLS = [
           "prefers that worker while healthy; a stale/offline pin falls back to a live "
           "worker or local execution. Auto falls back to local when no worker can take "
           "the job; `where=remote` queues instead. Blocking waits use a 25-second budget and continue "
-          "sync/local work in the background while returning a job id to poll; with wait=true, where=auto "
-          "is treated as remote (explicit where=local runs in this bridge process's background). "
+          "sync/local work in a detached helper process while returning a job id to poll; with wait=true, "
+          "where=auto is treated as remote (explicit where=local runs in the detached helper). "
           "Supports `artifacts` globs (JUnit "
           "summary), `idempotency_key`, `cpus` and `memory_mb`.",
           {"repo_path": {"type": "string"},
@@ -80,8 +85,8 @@ TOOLS = [
           "Validate a repository using .dispatch.toml or auto-detected defaults. Defaults: "
           "where=remote, wait=false (returns the queued job for status polling), needs=[linux], "
           "timeout=1800s. Use wait=true for a compact final summary. Supports idempotency_key. "
-          "Blocking waits use a 25-second budget and continue sync/local work in the background; wait=true "
-          "with where=auto is placed remotely instead of falling back locally. "
+          "Blocking waits use a 25-second budget and continue sync/local work in a detached helper process; "
+          "wait=true with where=auto is placed remotely instead of falling back locally. "
           "Overrides cmd/image/where/host/"
           "timeout_s/caches/cpus/memory_mb/artifacts.",
           {"repo_path": {"type": "string"},
@@ -187,14 +192,15 @@ def _job_summary(job):
 def _run_bounded(run_job, args, kwargs, wait_seconds):
     """Run a blocking submit with a bounded wait, continuing in the background.
 
-    The hub submission and follow work run in a daemon thread. If the wait
-    budget expires, return the last submitted job snapshot while the thread
-    finishes sync/local execution and posts results. For remote jobs the
-    thread only needs to complete sync; for local jobs it must finish the
-    inline local command because the requester is the executor.
+    Real submissions use a detached ``dispatch.follow`` process so sync and
+    local execution survive the bridge. Monkeypatched/test runners use the
+    in-process daemon-thread fallback. If the wait budget expires, return the
+    last submitted job snapshot while follow work finishes and posts results.
     """
     if not kwargs.get("blocking") or wait_seconds is None:
         return run_job(*args, **kwargs)
+    if run_job is _DEFAULT_RUN_JOB and os.name == "posix":
+        return _run_detached(args[1], kwargs, wait_seconds)
     submitted = {}
     submitted_event = threading.Event()
     result = {}
@@ -225,6 +231,89 @@ def _run_bounded(run_job, args, kwargs, wait_seconds):
             raise result["error"]
         return result["value"]
     return submitted, 202
+
+
+def _run_detached(repo_path, kwargs, wait_seconds):
+    """Run the blocking submit in a detached process that survives the bridge."""
+    spec = dict(kwargs, repo_path=repo_path)
+    proc = subprocess.Popen(
+        [sys.executable, "-P", "-m", "dispatch.follow"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        text=True, start_new_session=True, env=os.environ.copy())
+    try:
+        proc.stdin.write(json.dumps(spec))
+        proc.stdin.close()
+    except (BrokenPipeError, OSError):
+        pass
+    events = queue.Queue()
+
+    def read_events():
+        try:
+            for line in proc.stdout:
+                try:
+                    events.put(json.loads(line))
+                except ValueError:
+                    continue
+        except (OSError, ValueError):
+            pass
+        finally:
+            events.put({"type": "eof"})
+
+    def reap():
+        proc.wait()
+
+    threading.Thread(target=read_events, daemon=True).start()
+    threading.Thread(target=reap, daemon=True).start()
+    submitted = None
+
+    def handle(event):
+        nonlocal submitted
+        kind = event.get("type")
+        if kind == "submitted":
+            submitted = event.get("job")
+            return None
+        if kind == "result":
+            return event.get("job"), event.get("status", 202)
+        if kind == "error":
+            raise RuntimeError(event.get("error", "background job failed"))
+        return None
+
+    def take_event(timeout):
+        try:
+            return events.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+    deadline = time.monotonic() + float(wait_seconds)
+    eof = False
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        event = take_event(remaining)
+        if event is None:
+            break
+        if event.get("type") == "eof":
+            eof = True
+            break
+        handled = handle(event)
+        if handled is not None:
+            return handled
+    if submitted is not None:
+        return submitted, 202
+    if eof:
+        raise RuntimeError("background worker exited before submitting the job")
+    while True:
+        event = take_event(DETACHED_SUBMIT_GRACE)
+        if event is None:
+            raise RuntimeError("background submit timed out")
+        if event.get("type") == "eof":
+            raise RuntimeError("background worker exited before submitting the job")
+        handled = handle(event)
+        if handled is not None:
+            return handled
+        if submitted is not None:
+            return submitted, 202
 
 
 def call_tool(name, arguments, http):

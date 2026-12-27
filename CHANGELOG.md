@@ -14,11 +14,11 @@ All notable user-visible changes are recorded here. The format follows
   explicit member list, fixing BSD tar's recursive exclusion semantics), and the tree hash includes ignored
   untracked source that is synced. Root-level coverage output is excluded only when it contains no tracked
   source; tracked root coverage is synced and hashed.
-- MCP `submit`/`validate` blocking waits use a 25-second budget, continue sync/local work in a background
-  worker thread of the long-lived bridge, and return the submitted job id to poll when the budget expires;
-  MCP HTTP requests time out at 30 seconds. `wait=true` with `where=auto` is placed as remote so a bounded
-  wait does not start an implicit local build; explicit `where=local` runs in the bridge's background (if
-  the bridge exits before a local job finishes, that job is interrupted).
+- MCP `submit`/`validate` blocking waits use a 25-second budget, continue sync/local work in a detached
+  `dispatch.follow` helper process that survives the bridge, and return the submitted job id to poll when
+  the budget expires; MCP HTTP requests time out at 30 seconds. `wait=true` with `where=auto` is placed as
+  remote so a bounded wait does not start an implicit local build; explicit `where=local` runs in the
+  detached helper.
 
 ### Added
 

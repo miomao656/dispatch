@@ -1,4 +1,4 @@
-recursive-include tests *.py
+recursive-include tests *.py *.mjs
 recursive-include assets *.svg
 recursive-include .agents *.md
 recursive-include deploy *
