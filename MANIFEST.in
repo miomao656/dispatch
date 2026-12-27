@@ -2,4 +2,5 @@ recursive-include tests *.py *.mjs
 recursive-include assets *.svg
 recursive-include .agents *.md
 recursive-include deploy *
-include AGENTS.md README.md USE-CASES.md CHANGELOG.md bootstrap.sh Makefile Dockerfile.agent
+recursive-include docs *.md
+include AGENTS.md README.md ONBOARDING.md CONTRIBUTING.md SECURITY.md USE-CASES.md CHANGELOG.md bootstrap.sh Makefile Dockerfile.agent
