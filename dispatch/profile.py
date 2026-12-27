@@ -30,6 +30,8 @@ ADAPTERS = {
         "markers": ("gradlew",),
         "image": DEFAULT_IMAGES["gradle"],
         "cmd": ["./gradlew", "test"],
+        "cache": [".gradle-user=gradle-user"],
+        "env": {"GRADLE_USER_HOME": "/w/.gradle-user"},
         "timeout_s": 1800,
     },
     "pytest": {

@@ -60,7 +60,7 @@ def test_version_230_and_followup_docs():
     readme = (ROOT / "README.md").read_text()
     use_cases = (ROOT / "USE-CASES.md").read_text()
     changelog = (ROOT / "CHANGELOG.md").read_text()
-    assert "84 use cases" in readme and "## [2.3.0]" in changelog
+    assert "88 use cases" in readme and "## [2.3.0]" in changelog
     for needle in ("service_health_interval", "preflight", "ack_cancel", "--service",
                    "dispatch_jobs_with_services", "memory_mb", "generation"):
         assert needle in readme, needle

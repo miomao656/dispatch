@@ -55,6 +55,21 @@ def test_dashboard_progress_elapsed_and_sort_controls(http_call):
         assert needle in html, needle
 
 
+def test_dashboard_friendly_controls_and_responsive_layout(http_call):
+    code, html = http_call("GET", "/")
+    assert code == 200
+    for needle in (
+        'id="conn"', 'id="refreshNow"', 'id="autoRefresh"', 'id="search"',
+        'id="tokToggle"', 'type="password"', 'class="stats"', 'data-filter="active"',
+        "aria-pressed", 'id="stat-active"', 'id="notice"', 'id="copyLog"',
+        'id="clearLog"', "No jobs match your search or filter.", "setFilter",
+        "handleUnauthorized", "Token required", "prefers-reduced-motion",
+        "@media (max-width: 720px)", "minmax(0, 1fr)", "Copy log",
+        "Search repo, job, host", "Host settings", "autoRefresh", "No workers registered",
+    ):
+        assert needle in html, needle
+
+
 def test_dashboard_favicon(http_call):
     code, html = http_call("GET", "/")
     assert code == 200 and 'href="/favicon.svg"' in html
@@ -222,6 +237,23 @@ def test_darwin_job_runs_locally(http_call):
 def test_submit_falls_back_to_local_without_live_workers(http_call):
     code, job = http_call("POST", "/v1/jobs", SPEC)
     assert code == 202 and job["state"] == "local"
+
+
+def test_submit_rotates_across_idle_workers(http_call):
+    for name in ("alpha", "beta"):
+        code, added = http_call("POST", "/v1/hosts",
+                                {"name": name, "slots": 2, "labels": ["linux"]})
+        assert code == 201
+        code, _ = http_call("POST", "/v1/hosts/%s/heartbeat" % name, {"running": []},
+                            hdr(added["token"]))
+        assert code == 200
+    placed = []
+    for index in range(4):
+        code, job = http_call("POST", "/v1/jobs", dict(
+            SPEC, repo="rotate-%d" % index, tree_id="rotate-%d" % index))
+        assert code == 202 and job["state"] == "pending_sync"
+        placed.append(job["host"])
+    assert placed == ["alpha", "beta", "alpha", "beta"]
 
 
 def test_submit_remote_without_live_workers_queues(http_call):

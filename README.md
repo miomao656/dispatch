@@ -80,7 +80,9 @@ flowchart LR
 `--where auto` (the default) runs locally if no compatible live worker can take the job; use `--where remote` to
 queue instead. `--host NAME` prefers that worker: a live but busy or draining pin waits in the queue, while a
 stale/offline pin falls through to another live worker or local fallback. One repository runs at most once per
-worker at a time. Jobs with `services` are Docker-only: `where=local` is rejected with `services require a Docker
+worker at a time. Among equally loaded compatible workers, the least-recently-used one wins, so sequential or
+burst auto jobs rotate across available workers instead of always taking the alphabetically first host. Jobs with
+`services` are Docker-only: `where=local` is rejected with `services require a Docker
 worker`, and `where=auto` queues when no eligible Docker worker is available instead of falling back to a native
 worker or the requester. See [How dispatch works](docs/how-it-works.md) for placement, lifecycle and state diagrams.
 Existing database rows predate backend advertisement and migrate to `native` until a heartbeat explicitly
@@ -111,7 +113,9 @@ MCP tools are `validate`, `explain`, `submit`, `status`, `jobs`, `logs`, `cancel
    after context loss, and `logs(job_id, tail=...)` to read output.
 3. For a custom command or image, use `submit(repo_path, cmd, image, ...)`; `image` may be omitted/`auto`.
    Both `validate` and `submit` default to `wait=false`; pass `wait=true` for a compact final summary on short
-   jobs and optionally `wait_seconds` to bound the block. Blocking responses do not inline logs; use `logs`.
+   jobs and optionally `wait_seconds` to bound the block. MCP blocking waits are capped at 25 seconds so long
+   builds return a job id to poll instead of timing out the harness request. Blocking responses do not inline
+   logs; use `logs`.
 
 The stdio bridge supports both modern MCP (`2026-07-28`: `server/discover`, stateless `_meta`, `resultType`) and
 legacy `initialize` clients through `2025-06-18`. Failed tool calls set MCP `isError` in addition to their JSON
@@ -220,7 +224,9 @@ timeout_s = 1800
 ```
 
 Without a plan, detection covers Cargo (`engine-ci:1.100.1`), Gradle (`ghcr.io/cirruslabs/android-sdk:36`),
-pytest/Python (`python:3.14-slim`) and npm/Node (`node:24-bookworm`). Explicit CLI/MCP overrides win. CLI
+pytest/Python (`python:3.14-slim`) and npm/Node (`node:24-bookworm`). Auto-detected Gradle jobs mount a
+persistent `.gradle-user` cache and set `GRADLE_USER_HOME=/w/.gradle-user` by default, so the Gradle wrapper
+and dependency jars are downloaded once per worker instead of once per job. Explicit CLI/MCP overrides win. CLI
 parity: `dispatch explain --repo <path>`, `dispatch validate --repo <path>` (`--wait` for the final log) and
 `dispatch images`.
 
@@ -228,12 +234,15 @@ parity: `dispatch explain --repo <path>`, `dispatch validate --repo <path>` (`--
 
 ### Dashboard, metrics and recovery
 
-The dashboard is `http://<hub>:8129/` (paste the client token). It shows job progress (queued → syncing → ready →
-running/local → done; lifecycle, not build percentage), elapsed time, logs, cancel/retry, host drain and host
-settings. Hosts list their **local/remote scope and OS type**; the job host column uses `remote (Linux)`-style
-labels for remote workers and `local (macOS)`-style labels for local fallback. A worker that misses its heartbeat is shown as `stale` and is skipped by placement. A `local` job runs
-on the requesting device and cannot be cancelled from the hub; stop it there, or use `--where remote` when a job
-must be cancellable.
+The dashboard is `http://<hub>:8129/` (paste the client token). It shows a live connection health pill, summary
+cards that filter by Active/Passed/Failed/Cancelled, text search, an auto-refresh toggle, job progress
+(queued → syncing → ready → running/local → done; lifecycle, not build percentage), elapsed time, logs with
+copy/clear controls, cancel/retry, host load, host drain and host settings. Token inputs are masked with a
+show/hide toggle; job ids copy on click. Hosts list their **local/remote scope and OS type**; the job host
+column uses OS-labelled remote workers and `local (macOS)`-style labels for local fallback. A worker that misses
+its heartbeat is shown as `stale` and is skipped by placement. A `local` job runs on the requesting device and
+cannot be cancelled from the hub; stop it there, or use `--where remote` when a job must be cancellable. The
+layout collapses to a single column on narrow screens.
 
 `dispatch metrics` emits Prometheus text; `dispatch host-rotate <name>` and `dispatch host-remove <name>` manage
 workers. If a worker dies with a job running, dispatch reroutes it to another live worker (the client re-syncs
@@ -246,8 +255,10 @@ gone; a fresh live worker is rejected with 409 unless the job is already acknowl
 empty `running` list acknowledges cancellation through the normal heartbeat.
 Queued work (`where=remote` or a busy pinned host) becomes `pending_sync` when a worker heartbeats so the client
 still syncs before it runs. Result cache hits are scoped to the repo and bypassed when artifacts are requested;
-the tree hash includes staged and untracked content. A worker is eligible for placement only after its first
-heartbeat.
+the tree hash includes staged and untracked content. Sync excludes generated output and secret files
+(`build`, `.gradle`, `node_modules`, `keystore`, `*.jks`, `local.properties`, and root-level `coverage/`) but
+preserves nested source packages such as `feature/workshifts/coverage`. A worker is eligible for placement only
+after its first heartbeat.
 
 Public job responses expose sorted `env_keys`, safe sidecar metadata (`name`, `image`, sorted
 `env_keys`), and parsed `service_status` (`name` and validated `state` only); environment values,
@@ -348,7 +359,7 @@ The agent cleans up after every build; no cron or manual sweep is needed for nor
 | [docs/how-it-works.md](docs/how-it-works.md) | diagrams and explained states: placement, job lifecycle, heartbeats |
 | [docs/harness-integration.md](docs/harness-integration.md) | per-harness wiring, reload semantics and agent guidance |
 | [docs/harness-ux-research.md](docs/harness-ux-research.md) | research: simpler MCP and session flows for coding agents |
-| [USE-CASES.md](USE-CASES.md) | supported contract: 84 use cases → the test proving each |
+| [USE-CASES.md](USE-CASES.md) | supported contract: 88 use cases → the test proving each |
 | [docs/versioning.md](docs/versioning.md) | stable interfaces, SemVer and deprecation policy |
 | [CHANGELOG.md](CHANGELOG.md) | release history of user-visible changes |
 | [deploy/README.md](deploy/README.md) | generic hub, Docker, systemd and native worker deployment templates |

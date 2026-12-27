@@ -36,19 +36,22 @@ def repo_busy(jobs, host_name):
             if job["state"] == "running" and job.get("host") == host_name}
 
 
-def pick_host(hosts, spec, running_by_host, now, staleness, busy_repos=None):
+def pick_host(hosts, spec, running_by_host, now, staleness, busy_repos=None,
+              last_used=None):
     busy_repos = busy_repos or {}
+    last_used = last_used or {}
     eligible = [
         h for h in hosts
         if host_eligible(h, spec, running_by_host.get(h["name"], 0), now, staleness)
         and spec.get("repo") not in busy_repos.get(h["name"], set())
     ]
-    eligible.sort(key=lambda h: (running_by_host.get(h["name"], 0), h["name"]))
+    eligible.sort(key=lambda h: (running_by_host.get(h["name"], 0),
+                                 last_used.get(h["name"], 0), h["name"]))
     return eligible[0] if eligible else None
 
 
 def decide(spec, hosts, running_by_host, now, staleness, workspace_root, job_id,
-           busy_repos=None):
+           busy_repos=None, last_used=None):
     """Return {'where': local|remote|queue, ...} for a job that has no cache hit."""
     where = spec.get("where") or "auto"
     services = bool(spec.get("services"))
@@ -65,7 +68,8 @@ def decide(spec, hosts, running_by_host, now, staleness, workspace_root, job_id,
     pinned = requested_host is not None and host_active(requested_host, now, staleness)
     if not pinned:
         spec = {key: value for key, value in spec.items() if key != "host"}
-    host = pick_host(hosts, spec, running_by_host, now, staleness, busy_repos)
+    host = pick_host(hosts, spec, running_by_host, now, staleness, busy_repos,
+                     last_used=last_used)
     if host is None:
         if services:
             # Sidecars require Docker; never silently run them on a native worker

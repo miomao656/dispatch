@@ -121,6 +121,19 @@ def _clean_service_states(body):
     return cleaned
 
 
+def _last_used_by_host(jobs):
+    """Latest assignment activity per worker, for fair round-robin tie-breaks."""
+    last_used = {}
+    for job in jobs:
+        host = job.get("host")
+        if not host:
+            continue
+        stamp = max(float(job.get("updated") or 0), float(job.get("created") or 0))
+        if stamp > last_used.get(host, 0):
+            last_used[host] = stamp
+    return last_used
+
+
 def _metric_label(value):
     return str(value).replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
 
@@ -359,11 +372,12 @@ class Manager:
         jobs = self.store.list_jobs()
         running = {h["name"]: self.store.running_count(h["name"]) for h in hosts}
         busy = {h["name"]: scheduler.repo_busy(jobs, h["name"]) for h in hosts}
+        last_used = _last_used_by_host(jobs)
         placement = scheduler.decide(
             {"needs": needs, "where": where, "repo": repo, "host": requested_host,
              "services": bool(services), "generation": 1},
             hosts, running, now, self.cfg["staleness"], self.cfg["workspace_root"],
-            job_id, busy)
+            job_id, busy, last_used)
         host_by_name = {host["name"]: host for host in hosts}
         if placement["where"] == "local":
             base.update({"state": "local", "started_at": now})
@@ -993,11 +1007,13 @@ class Manager:
         jobs = self.store.list_jobs()
         running = {host["name"]: self.store.running_count(host["name"]) for host in hosts}
         busy = {host["name"]: scheduler.repo_busy(jobs, host["name"]) for host in hosts}
+        last_used = _last_used_by_host(jobs)
         services = bool(json.loads(job.get("services") or "[]"))
         generation = int(job.get("generation") or 1) + 1
         spec = {"needs": json.loads(job["needs"] or "[]"), "repo": job["repo"],
                 "services": services, "generation": generation}
-        host = scheduler.pick_host(hosts, spec, running, now, self.cfg["staleness"], busy)
+        host = scheduler.pick_host(hosts, spec, running, now, self.cfg["staleness"], busy,
+                                   last_used=last_used)
         if host:
             root = (host.get("workspace_root") or self.cfg["workspace_root"]).rstrip("/")
             return {"state": "pending_sync", "host": host["name"],

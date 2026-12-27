@@ -58,6 +58,22 @@ def test_pick_host_prefers_least_loaded_then_name():
     assert scheduler.pick_host(hosts, spec, {"alpha": 1, "zeta": 1}, 1000, 30) is None
 
 
+def test_pick_host_prefers_least_recently_used_on_ties():
+    spec = {"needs": ["linux"]}
+    hosts = [host("alpha"), host("zeta")]
+    assert scheduler.pick_host(
+        hosts, spec, {}, 1000, 30, last_used={"alpha": 20, "zeta": 10})["name"] == "zeta"
+    assert scheduler.pick_host(
+        hosts, spec, {}, 1000, 30, last_used={"alpha": 10, "zeta": 20})["name"] == "alpha"
+    assert scheduler.decide(
+        spec, hosts, {}, 1000, 30, "/ws", "j",
+        last_used={"alpha": 20, "zeta": 10})["host"] == "zeta"
+    # Current load still wins over recency.
+    assert scheduler.pick_host(
+        hosts, spec, {"alpha": 1}, 1000, 30,
+        last_used={"alpha": 0, "zeta": 20})["name"] == "zeta"
+
+
 def test_decide_local_for_darwin_and_where_local():
     assert scheduler.decide({"needs": ["darwin"]}, [], {}, 1, 30, "/ws", "j") == {"where": "local"}
     assert scheduler.decide({"needs": [], "where": "local"}, [], {}, 1, 30, "/ws", "j") == {"where": "local"}

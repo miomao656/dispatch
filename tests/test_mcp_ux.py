@@ -106,6 +106,25 @@ def test_wait_seconds_keys_and_compact_blocking_summary(monkeypatch):
                                  "wait": True, "wait_seconds": -1}, ok_http())
 
 
+def test_mcp_wait_is_bounded_for_long_jobs(monkeypatch):
+    seen = []
+
+    monkeypatch.setattr(mcp.profiles, "resolve", lambda repo, **kwargs: dict(PLAN))
+    monkeypatch.setattr(
+        mcp.job_runner, "run_job",
+        lambda http, repo, **kwargs: (seen.append(kwargs) or
+                                      ({"id": "bld-1", "state": "running"}, 202)))
+    mcp.call_tool("submit", {"repo_path": "/tmp/r", "cmd": ["x"], "image": "i",
+                             "wait": True}, ok_http())
+    assert seen[-1]["wait_seconds"] == mcp.MCP_WAIT_SECONDS_MAX
+    mcp.call_tool("validate", {"repo_path": "/tmp/r", "wait": True,
+                               "wait_seconds": 120}, ok_http())
+    assert seen[-1]["wait_seconds"] == mcp.MCP_WAIT_SECONDS_MAX
+    mcp.call_tool("submit", {"repo_path": "/tmp/r", "cmd": ["x"], "image": "i",
+                             "wait": True, "wait_seconds": 5}, ok_http())
+    assert seen[-1]["wait_seconds"] == 5.0
+
+
 def test_summary_hints_and_mcp_error_flags():
     queued = mcp._job_summary({"id": "q", "state": "queued"})
     assert queued["placement"] == "queue" and queued["cancellable"] is True

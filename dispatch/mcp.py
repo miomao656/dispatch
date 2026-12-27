@@ -14,6 +14,7 @@ PROTOCOL = "2026-07-28"
 LEGACY_PROTOCOL = "2025-06-18"
 LEGACY = ("2025-06-18", "2025-03-26", "2024-11-05")
 SUPPORTED = (PROTOCOL,) + LEGACY
+MCP_WAIT_SECONDS_MAX = 25.0
 PROTOCOL_META = "io.modelcontextprotocol/protocolVersion"
 CAPS_META = "io.modelcontextprotocol/clientCapabilities"
 SERVER_INFO_META = "io.modelcontextprotocol/serverInfo"
@@ -25,7 +26,8 @@ INSTRUCTIONS = (
     "validate and submit return after submit/sync by default (wait=false). Poll status(job_id) or "
     "jobs(limit=..., repo=..., state=..., host=...) for compact summaries, and read logs(job_id, tail=...) "
     "only when needed. Pass wait=true for a blocking final summary on short jobs; optionally bound it "
-    "with wait_seconds. "
+    "with wait_seconds. Blocking MCP waits are capped at 25 seconds so long jobs return a job id "
+    "to poll instead of hitting the client request timeout. "
     "submit accepts custom cmd/image; image defaults to auto-detection. macOS-only work (xcodebuild, "
     "iOS, CoreAudio/VST3/AU) can use a registered native macOS worker with needs=['darwin'] "
     "(image ignored); with no eligible host, where=auto falls back to local execution, while "
@@ -47,7 +49,8 @@ TOOLS = [
           "(wait=false); set wait=true for a compact final summary. `host` "
           "prefers that worker while healthy; a stale/offline pin falls back to a live "
           "worker or local execution. Auto falls back to local when no worker can take "
-          "the job; `where=remote` queues instead. Supports `artifacts` globs (JUnit "
+          "the job; `where=remote` queues instead. Blocking waits are capped at 25 seconds. "
+          "Supports `artifacts` globs (JUnit "
           "summary), `idempotency_key`, `cpus` and `memory_mb`.",
           {"repo_path": {"type": "string"},
            "cmd": {"type": "array", "items": {"type": "string"}},
@@ -71,7 +74,7 @@ TOOLS = [
           "Validate a repository using .dispatch.toml or auto-detected defaults. Defaults: "
           "where=remote, wait=false (returns the queued job for status polling), needs=[linux], "
           "timeout=1800s. Use wait=true for a compact final summary. Supports idempotency_key. "
-          "Overrides cmd/image/where/host/"
+          "Blocking waits are capped at 25 seconds. Overrides cmd/image/where/host/"
           "timeout_s/caches/cpus/memory_mb/artifacts.",
           {"repo_path": {"type": "string"},
            "cmd": {"type": "array", "items": {"type": "string"}},
@@ -192,6 +195,9 @@ def call_tool(name, arguments, http):
                 raise ValueError("wait_seconds must be a non-negative number")
             if not wait:
                 raise ValueError("wait_seconds requires wait=true")
+        if wait:
+            wait_seconds = MCP_WAIT_SECONDS_MAX if wait_seconds is None else min(
+                float(wait_seconds), MCP_WAIT_SECONDS_MAX)
         resolved = profiles.resolve(
             repo_path,
             cmd=args.get("cmd"),

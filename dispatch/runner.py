@@ -22,7 +22,20 @@ except ImportError:  # pragma: no cover - macOS/Linux have fcntl
 
 EXCLUDES = ["node_modules", "target", "build", ".dart_tool", ".gradle", ".venv",
             "__pycache__", "Pods", ".home", ".cargo", ".cache", ".npm", "dist",
-            "coverage", "keystore", "*.keystore", "*.jks", "local.properties"]
+            "keystore", "*.keystore", "*.jks", "local.properties"]
+ROOT_EXCLUDES = ["coverage"]
+
+
+def _excluded_path(name):
+    """Whether a relative path is a generated/secret sync exclusion.
+
+    ``ROOT_EXCLUDES`` are output directories only at the repository root, so
+    tracked source packages such as ``feature/workshifts/coverage`` survive.
+    """
+    parts = name.split("/")
+    if parts and any(fnmatch.fnmatch(parts[0], pattern) for pattern in ROOT_EXCLUDES):
+        return True
+    return any(fnmatch.fnmatch(part, pattern) for part in parts for pattern in EXCLUDES)
 
 
 def tree_id(path):
@@ -38,8 +51,7 @@ def tree_id(path):
     digest = hashlib.sha256(raw.encode())
     untracked = git("ls-files", "--others", "--exclude-standard", "-z")
     for name in sorted(filter(None, untracked.split("\0"))):
-        if any(fnmatch.fnmatch(part, pattern) for part in name.split("/")
-               for pattern in EXCLUDES):
+        if _excluded_path(name):
             continue
         digest.update(b"\0" + name.encode())
         try:
@@ -61,6 +73,8 @@ def sync_tree(src, host, workspace):
                "-e", "ssh"]
         for name in EXCLUDES:
             cmd += ["--exclude", name]
+        for name in ROOT_EXCLUDES:
+            cmd += ["--exclude", "/" + name]
         cmd += [src.rstrip("/") + "/", "%s:%s/" % (host, workspace)]
         done = subprocess.run(cmd, capture_output=True, text=True)
         if done.returncode != 0:
@@ -69,9 +83,10 @@ def sync_tree(src, host, workspace):
             if line.startswith("Total transferred file size:"):
                 return line.split(":", 1)[1].strip()
         return "rsync"
+    excludes = ["--exclude=%s" % name for name in EXCLUDES]
+    excludes += ["--exclude=./%s" % name for name in ROOT_EXCLUDES]
     stream = "tar -C %s -cf - %s . | ssh %s %s" % (
-        shlex.quote(src.rstrip("/")),
-        " ".join("--exclude=%s" % name for name in EXCLUDES),
+        shlex.quote(src.rstrip("/")), " ".join(excludes),
         shlex.quote(host), shlex.quote("tar --no-same-owner -xf - -C " + workspace))
     env = os.environ.copy()
     env["COPYFILE_DISABLE"] = "1"       # macOS tar: do not turn xattrs into ._ AppleDouble files

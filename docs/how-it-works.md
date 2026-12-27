@@ -36,7 +36,7 @@ flowchart TD
   PL -->|yes| R[Run on that worker]
   PL -->|busy / draining / full| Q[Wait in queue]
   P -->|no pin, or pin is stale/missing| E{"Any live worker<br/>with needed labels,<br/>a free slot and free repo?"}
-  E -->|yes| R2[Run on least-loaded worker]
+  E -->|yes| R2[Run on least-loaded, least-recently-used worker]
   E -->|no, where=remote| Q
   E -->|no, where=auto| L
 ```
@@ -49,6 +49,8 @@ The short rules:
 - `where=remote` waits in the queue instead of falling back to local.
 - `--host NAME` **prefers** a worker: a live but busy/draining pinned worker keeps the job queued; a
   stale/offline pin falls through to another live worker (or local for auto jobs).
+- Among equally loaded workers, placement prefers the least-recently-used host (then name), so sequential
+  and burst auto jobs rotate across available workers rather than always choosing the first one.
 - One repository runs at most once on a given worker at a time; caches are not concurrency-safe.
 - A worker must be `ready` **and** heartbeating recently to receive work. An old heartbeat is shown as
   `stale` in the dashboard and CLI; it is skipped by placement.

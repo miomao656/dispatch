@@ -70,6 +70,19 @@ def test_tree_id_includes_staged_and_untracked_content(tmp_path):
     before_excluded = cli.tree_id(str(repo))
     (repo / "build" / "ignored.txt").write_text("changed")
     assert cli.tree_id(str(repo)) == before_excluded
+    # Root coverage output is excluded, but a nested package with the same
+    # name is ordinary source and must participate in the tree identity.
+    (repo / "coverage").mkdir()
+    (repo / "coverage" / "lcov.info").write_text("root output")
+    root_coverage = cli.tree_id(str(repo))
+    (repo / "coverage" / "lcov.info").write_text("changed output")
+    assert cli.tree_id(str(repo)) == root_coverage
+    nested = repo / "feature" / "workshifts" / "coverage"
+    nested.mkdir(parents=True)
+    (nested / "CoverageScreen.kt").write_text("one")
+    nested_one = cli.tree_id(str(repo))
+    (nested / "CoverageScreen.kt").write_text("two")
+    assert cli.tree_id(str(repo)) != nested_one
 
 
 def test_shell_command_preserves_argv_boundaries():
@@ -166,6 +179,25 @@ def test_sync_tree_tar_sets_copyfile_disable(monkeypatch):
     monkeypatch.setattr(runner_mod.subprocess, "run", fake)
     assert cli.sync_tree("/src", "worker-c", "/ws/job") == "tar stream"
     assert seen["env"]["COPYFILE_DISABLE"] == "1"
+
+
+def test_sync_tree_preserves_nested_coverage_source(monkeypatch):
+    fake, calls = _fake_subprocess()
+    monkeypatch.setattr(runner_mod.subprocess, "run", fake)
+    assert cli.sync_tree("/src", "worker-c", "/ws/job") == "123 B"
+    rsync = next(c for c in calls if isinstance(c, list) and c[0] == "rsync")
+    pairs = list(zip(rsync, rsync[1:]))
+    assert ("--exclude", "/coverage") in pairs
+    assert ("--exclude", "coverage") not in pairs
+    assert ("--exclude", "build") in pairs
+
+    fake, calls = _fake_subprocess(rsync=False)
+    monkeypatch.setattr(runner_mod.subprocess, "run", fake)
+    assert cli.sync_tree("/src", "worker-c", "/ws/job") == "tar stream"
+    tar = next(c for c in calls if isinstance(c, str) and c.startswith("tar"))
+    assert "--exclude=./coverage" in tar
+    assert "--exclude=coverage" not in tar
+    assert "--exclude=build" in tar
 
 
 def test_run_cache_hit_returns_cached_result():

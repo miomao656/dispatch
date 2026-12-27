@@ -124,6 +124,18 @@ def test_resolve_overrides_profile_and_detection(tmp_path):
     }
 
 
+def test_gradle_adapter_defaults_to_persistent_cache(tmp_path):
+    (tmp_path / "gradlew").write_text("")
+    out = profile.resolve(tmp_path)
+    assert out["adapter"] == "gradle"
+    assert out["caches"] == [{"path": ".gradle-user", "key": "gradle-user"}]
+    assert out["env"] == {"GRADLE_USER_HOME": "/w/.gradle-user"}
+    custom = profile.resolve(
+        tmp_path, caches=[{"path": "x", "key": "y"}], env={"GRADLE_USER_HOME": "/custom"})
+    assert custom["caches"] == [{"path": "x", "key": "y"}]
+    assert custom["env"] == {"GRADLE_USER_HOME": "/custom"}
+
+
 def test_resolve_profile_and_errors(tmp_path):
     (tmp_path / ".dispatch.toml").write_text(
         'image = "custom"\ncmd = ["x"]\nwhere = "local"\ntimeout_s = 5\n')
