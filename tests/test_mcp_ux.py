@@ -106,7 +106,7 @@ def test_wait_seconds_keys_and_compact_blocking_summary(monkeypatch):
                                  "wait": True, "wait_seconds": -1}, ok_http())
 
 
-def test_mcp_wait_is_bounded_for_long_jobs(monkeypatch):
+def test_mcp_wait_seconds_are_capped(monkeypatch):
     seen = []
 
     monkeypatch.setattr(mcp.profiles, "resolve", lambda repo, **kwargs: dict(PLAN))

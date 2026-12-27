@@ -438,6 +438,7 @@ let refreshing = false;
 let authWarned = false;
 let networkWarned = false;
 let editingHost = null;
+let logRequestId = 0;
 const GROUPS = {
   all: null,
   active: new Set(["queued", "pending_sync", "ready", "running", "local"]),
@@ -502,17 +503,17 @@ function renderJobs() {
   el("jobs").innerHTML = filtered.slice(0, 40).map((j) => {
     const terminal = ["done", "failed", "cancelled"].includes(j.state);
     const button = terminal
-      ? `<button type="button" class="btn small" onclick="act('POST','/v1/jobs/${esc(j.id)}/retry','Retry requested')">Retry</button>`
+      ? `<button type="button" class="btn small" data-job-action="retry" data-job="${esc(j.id)}">Retry</button>`
       : j.state === "local"
         ? '<span class="muted" title="runs on the requester">local</span>'
-        : `<button type="button" class="btn small" onclick="act('DELETE','/v1/jobs/${esc(j.id)}','Cancel requested')">Cancel</button>`;
+        : `<button type="button" class="btn small" data-job-action="cancel" data-job="${esc(j.id)}">Cancel</button>`;
     const ts = j.test_summary;
     const failures = ts ? (Number(ts.failures) || 0) + (Number(ts.errors) || 0) : 0;
     const tests = ts
       ? `<td class="${failures ? "failed" : "done"}" title="${esc((ts.failed || []).join(", "))}">${esc(ts.passed)}/${esc(ts.tests)}</td>`
       : "<td>—</td>";
     const artifact = (j.artifacts || []).length
-      ? ` <button type="button" class="btn small" onclick="downloadArtifact('${esc(j.id)}')">Artifact</button>` : "";
+      ? ` <button type="button" class="btn small" data-job-action="artifact" data-job="${esc(j.id)}">Artifact</button>` : "";
     const host = j.state === "local"
       ? `<span class="muted" title="runs on the requester">${esc(localLabel(j))}</span>`
       : j.host
@@ -521,14 +522,14 @@ function renderJobs() {
           ? '<span class="badge hit">cache</span>'
           : "—";
     return `<tr class="${j.id === selectedJob ? "selected" : ""}">
-      <td><button type="button" class="linkbtn" title="Copy job ID ${esc(j.id)}" onclick="copyText('${esc(j.id)}','Job ID copied')">${esc(j.id)}</button></td>
+      <td><button type="button" class="linkbtn" title="Copy job ID ${esc(j.id)}" data-job-action="copy-id" data-job="${esc(j.id)}">${esc(j.id)}</button></td>
       <td class="repo-cell" title="${esc(j.repo_path || j.repo)}">${esc(j.repo)}</td>
       <td class="progress-cell">${progressHtml(j)}</td><td>${host}</td>
       <td title="${esc(fullTime(j.created))}">${esc(fmtTime(j.created))}</td>
       <td title="${terminal ? "Run duration for finished jobs" : "Time since created (live)"}">${esc(fmtElapsed(j.elapsed))}</td>
       ${tests}<td>${esc(j.exit_code ?? "—")}</td>
       <td>${j.cache_hit ? '<span class="badge hit">hit</span>' : '<span class="muted">—</span>'}</td>
-      <td class="actions"><button type="button" class="btn small" onclick="showLogs('${esc(j.id)}')">Logs</button> ${button}${artifact}</td></tr>`;
+      <td class="actions"><button type="button" class="btn small" data-job-action="logs" data-job="${esc(j.id)}">Logs</button> ${button}${artifact}</td></tr>`;
   }).join("");
 }
 
@@ -545,6 +546,7 @@ function renderHosts() {
   }
   el("hosts").innerHTML = hostCache.map((h) => {
     const action = h.status === "draining" ? "undrain" : "drain";
+    const actionLabel = action === "drain" ? "Drain" : "Undrain";
     const running = allJobs.filter((j) => j.host === h.name && j.state === "running").length;
     const pending = allJobs.filter((j) => j.host === h.name && ["pending_sync", "ready"].includes(j.state)).length;
     const statusClass = h.status === "ready" ? "ok" : h.status === "draining" ? "warn" : "err";
@@ -554,7 +556,7 @@ function renderHosts() {
       <td title="running jobs / slots, plus jobs syncing or ready for this worker"><b>${running}</b><span class="muted"> / ${esc(h.slots)}</span>${pending ? `<div class="muted small">+${pending} waiting</div>` : ""}</td>
       <td><span class="pill ${statusClass}">${esc(h.status)}</span></td>
       <td class="actions"><div class="host-actions"><button type="button" class="btn small" data-host-action="edit" data-host="${esc(h.name)}">Edit</button>
-      <button type="button" class="btn small" data-host-action="${action}" data-host="${esc(h.name)}">${action}</button>
+      <button type="button" class="btn small" data-host-action="${action}" data-host="${esc(h.name)}">${actionLabel}</button>
       <button type="button" class="btn small" data-host-action="rotate" data-host="${esc(h.name)}">Rotate</button>
       <button type="button" class="btn small danger" data-host-action="remove" data-host="${esc(h.name)}">Remove</button></div></td></tr>`;
   }).join("");
@@ -578,19 +580,24 @@ function renderLog(job) {
 
 async function showLogs(id) {
   selectedJob = id;
+  const requestId = ++logRequestId;
   el("logJob").textContent = "· " + id;
   el("log").textContent = "Loading logs for " + id + "…";
   el("copyLog").disabled = true;
   renderJobs();
   try {
     const res = await fetch("/v1/jobs/" + encodeURIComponent(id), { headers: authHeaders() });
+    if (requestId !== logRequestId || selectedJob !== id) return;
     if (!res.ok) {
       el("log").textContent = `logs failed: HTTP ${res.status}`;
       showToast(`Could not load logs (HTTP ${res.status}).`, "err");
       return;
     }
-    renderLog(await res.json());
+    const job = await res.json();
+    if (requestId !== logRequestId || selectedJob !== id) return;
+    renderLog(job);
   } catch (err) {
+    if (requestId !== logRequestId || selectedJob !== id) return;
     el("log").textContent = "Could not load logs: " + err;
     showToast("Could not load logs: " + err, "err");
   }
@@ -598,6 +605,7 @@ async function showLogs(id) {
 
 function clearLog() {
   selectedJob = null;
+  logRequestId += 1;
   el("logJob").textContent = "";
   el("log").textContent = "Select a job and choose “Logs” to inspect its output.";
   el("copyLog").disabled = true;
@@ -605,10 +613,15 @@ function clearLog() {
 }
 
 async function refreshSelectedLog() {
-  if (!selectedJob) return;
+  const id = selectedJob;
+  if (!id) return;
+  const requestId = logRequestId;
   try {
-    const res = await fetch("/v1/jobs/" + encodeURIComponent(selectedJob), { headers: authHeaders() });
-    if (res.ok) renderLog(await res.json());
+    const res = await fetch("/v1/jobs/" + encodeURIComponent(id), { headers: authHeaders() });
+    if (!res.ok) return;
+    const job = await res.json();
+    if (requestId !== logRequestId || selectedJob !== id) return;
+    renderLog(job);
   } catch (_) {}
 }
 
@@ -815,6 +828,19 @@ el("search").addEventListener("input", (event) => {
 for (const button of document.querySelectorAll(".stat[data-filter]")) {
   button.addEventListener("click", () => setFilter(button.dataset.filter));
 }
+el("jobs").addEventListener("click", (event) => {
+  const button = event.target.closest ? event.target.closest("button[data-job-action]") : null;
+  if (!button) return;
+  const id = button.dataset.job;
+  const action = button.dataset.jobAction;
+  if (action === "logs") showLogs(id);
+  else if (action === "retry") {
+    act("POST", "/v1/jobs/" + encodeURIComponent(id) + "/retry", "Retry requested");
+  } else if (action === "cancel") {
+    act("DELETE", "/v1/jobs/" + encodeURIComponent(id), "Cancel requested");
+  } else if (action === "artifact") downloadArtifact(id);
+  else if (action === "copy-id") copyText(id, "Job ID copied");
+});
 el("hadd").onclick = saveHost;
 el("hcancel").onclick = resetHostForm;
 el("copyLog").onclick = () => copyText(el("log").textContent, "Log copied");

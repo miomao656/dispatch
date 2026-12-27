@@ -49,8 +49,10 @@ The short rules:
 - `where=remote` waits in the queue instead of falling back to local.
 - `--host NAME` **prefers** a worker: a live but busy/draining pinned worker keeps the job queued; a
   stale/offline pin falls through to another live worker (or local for auto jobs).
-- Among equally loaded workers, placement prefers the least-recently-used host (then name), so sequential
-  and burst auto jobs rotate across available workers rather than always choosing the first one.
+- Among equally loaded workers eligible at submit or reroute time, placement prefers the least-recently-used
+  host (then name), so sequential and burst auto jobs rotate across available workers rather than always
+  choosing the first one. Queued jobs are claimed by the first eligible worker heartbeat; submit placement is
+  serialized so concurrent submissions cannot pick the same host from one stale snapshot.
 - One repository runs at most once on a given worker at a time; caches are not concurrency-safe.
 - A worker must be `ready` **and** heartbeating recently to receive work. An old heartbeat is shown as
   `stale` in the dashboard and CLI; it is skipped by placement.

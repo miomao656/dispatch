@@ -129,11 +129,19 @@ def test_gradle_adapter_defaults_to_persistent_cache(tmp_path):
     out = profile.resolve(tmp_path)
     assert out["adapter"] == "gradle"
     assert out["caches"] == [{"path": ".gradle-user", "key": "gradle-user"}]
-    assert out["env"] == {"GRADLE_USER_HOME": "/w/.gradle-user"}
+    assert out["env"] == {"GRADLE_USER_HOME": ".gradle-user"}
     custom = profile.resolve(
         tmp_path, caches=[{"path": "x", "key": "y"}], env={"GRADLE_USER_HOME": "/custom"})
     assert custom["caches"] == [{"path": "x", "key": "y"}]
     assert custom["env"] == {"GRADLE_USER_HOME": "/custom"}
+    project = tmp_path / "project"
+    (project / ".dispatch").mkdir(parents=True)
+    (project / ".dispatch" / "build.json").write_text(json.dumps({
+        "schema": 2, "adapter": "gradle", "workdir": "androidApp",
+        "env": {"EXTRA": "1"}}))
+    (project / "gradlew").write_text("")
+    planned = profile.resolve(project)
+    assert planned["env"] == {"EXTRA": "1", "GRADLE_USER_HOME": "../.gradle-user"}
 
 
 def test_resolve_profile_and_errors(tmp_path):

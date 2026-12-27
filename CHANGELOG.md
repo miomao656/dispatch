@@ -10,16 +10,22 @@ All notable user-visible changes are recorded here. The format follows
 
 - Sync and tree identity no longer drop nested source packages named `coverage`; only root-level coverage
   output is excluded (the previous rules excluded every directory with that name, including Kotlin/Java
-  feature packages). Source files now survive both rsync and tar fallback syncs.
-- Blocking MCP `submit`/`validate` waits are capped at 25 seconds, so long builds return a job id to poll
-  instead of hitting the client request timeout and losing the id.
+  feature packages). Source files survive both rsync and tar fallback syncs (the tar fallback now uses an
+  explicit member list, fixing BSD tar's recursive exclusion semantics), and the tree hash includes ignored
+  untracked source that is synced while excluding root-level coverage output from git status/diffs.
+- Remote MCP `submit`/`validate` blocking poll waits use a 25-second budget after submit/sync, so long remote
+  builds return a job id to poll instead of hitting the client request timeout and losing the id. Submit/sync
+  itself is not interrupted and local-fallback jobs still run inline because the requester is the executor.
 
 ### Added
 
-- Auto-detected Gradle jobs mount a persistent `.gradle-user` cache with `GRADLE_USER_HOME=/w/.gradle-user`,
-  reusing the Gradle wrapper and dependency downloads across jobs on the same worker.
+- Auto-detected Gradle jobs mount a persistent `.gradle-user` cache with a workdir-relative
+  `GRADLE_USER_HOME` (`.gradle-user`, or `../` back to the workspace root when `workdir` is set), so the same
+  default works for Docker, native workers, and local fallbacks and reuses Gradle wrapper/dependency
+  downloads across jobs.
 - Least-recently-used worker tie-breaking in placement, so equally loaded workers rotate instead of always
-  sending sequential/burst auto jobs to the alphabetically first host.
+  sending sequential/burst auto jobs to the alphabetically first host; submit placement is serialized so
+  concurrent submissions cannot reuse one stale placement snapshot.
 - A friendlier responsive dashboard: connection health, masked token input, summary filter cards, search,
   auto-refresh toggle, host load, copyable job ids and logs, clear empty/error states, and accessible status
   controls.

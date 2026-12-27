@@ -5,9 +5,11 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
+from dispatch import server as server_mod
 from dispatch.server import Manager, make_server
 from dispatch.store import Store
 
@@ -66,6 +68,8 @@ def test_dashboard_friendly_controls_and_responsive_layout(http_call):
         "handleUnauthorized", "Token required", "prefers-reduced-motion",
         "@media (max-width: 720px)", "minmax(0, 1fr)", "Copy log",
         "Search repo, job, host", "Host settings", "autoRefresh", "No workers registered",
+        'data-job-action="logs"', 'data-job-action="retry"', "logRequestId",
+        "event.target.closest", "actionLabel",
     ):
         assert needle in html, needle
 
@@ -254,6 +258,42 @@ def test_submit_rotates_across_idle_workers(http_call):
         assert code == 202 and job["state"] == "pending_sync"
         placed.append(job["host"])
     assert placed == ["alpha", "beta", "alpha", "beta"]
+
+
+def test_submit_placement_serializes_and_rotates(manager, monkeypatch):
+    manager.store.add_host("alpha", ["linux"], 2, "ta", 1000)
+    manager.store.add_host("beta", ["linux"], 2, "tb", 1000)
+    for name in ("alpha", "beta"):
+        manager.store.touch_host(name, time.time(), "/ws", backend="docker",
+                                 protocol=2, running=[])
+    original = server_mod.scheduler.decide
+    active = peak = 0
+    guard = threading.Lock()
+
+    def slow_decide(*args, **kwargs):
+        nonlocal active, peak
+        with guard:
+            active += 1
+            peak = max(peak, active)
+        time.sleep(0.05)
+        try:
+            return original(*args, **kwargs)
+        finally:
+            with guard:
+                active -= 1
+
+    monkeypatch.setattr(server_mod.scheduler, "decide", slow_decide)
+
+    def submit(index):
+        job, code, error = manager.submit(dict(
+            SPEC, repo="concurrent-%d" % index, tree_id="concurrent-%d" % index))
+        assert code == 202 and error is None
+        return job["host"]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        placed = list(pool.map(submit, range(2)))
+    assert peak == 1
+    assert sorted(placed) == ["alpha", "beta"]
 
 
 def test_submit_remote_without_live_workers_queues(http_call):

@@ -249,6 +249,7 @@ class Manager:
         self.cfg.update(cfg)
         self.store = store if store is not None else Store(":memory:")
         self._attempt_lock = threading.RLock()
+        self._placement_lock = threading.RLock()
 
     # -- client API ----------------------------------------------------
     def submit(self, spec):
@@ -368,27 +369,28 @@ class Manager:
                          "cache_hit": 1, "logs": cached["logs"] or "",
                          "started_at": now, "finished_at": now})
             return self._create_job(base), 202, None
-        hosts = self.store.list_hosts()
-        jobs = self.store.list_jobs()
-        running = {h["name"]: self.store.running_count(h["name"]) for h in hosts}
-        busy = {h["name"]: scheduler.repo_busy(jobs, h["name"]) for h in hosts}
-        last_used = _last_used_by_host(jobs)
-        placement = scheduler.decide(
-            {"needs": needs, "where": where, "repo": repo, "host": requested_host,
-             "services": bool(services), "generation": 1},
-            hosts, running, now, self.cfg["staleness"], self.cfg["workspace_root"],
-            job_id, busy, last_used)
-        host_by_name = {host["name"]: host for host in hosts}
-        if placement["where"] == "local":
-            base.update({"state": "local", "started_at": now})
-        elif placement["where"] == "remote":
-            placed = host_by_name[placement["host"]]
-            base.update({"state": "pending_sync", "host": placement["host"],
-                         "ssh_host": placed.get("ssh_host") or placement["host"],
-                         "workspace": placement["workspace"]})
-        else:
-            base.update({"state": "queued"})
-        return self._create_job(base), 202, None
+        with self._placement_lock:
+            hosts = self.store.list_hosts()
+            jobs = self.store.list_jobs()
+            running = {h["name"]: self.store.running_count(h["name"]) for h in hosts}
+            busy = {h["name"]: scheduler.repo_busy(jobs, h["name"]) for h in hosts}
+            last_used = _last_used_by_host(jobs)
+            placement = scheduler.decide(
+                {"needs": needs, "where": where, "repo": repo, "host": requested_host,
+                 "services": bool(services), "generation": 1},
+                hosts, running, now, self.cfg["staleness"], self.cfg["workspace_root"],
+                job_id, busy, last_used)
+            host_by_name = {host["name"]: host for host in hosts}
+            if placement["where"] == "local":
+                base.update({"state": "local", "started_at": now})
+            elif placement["where"] == "remote":
+                placed = host_by_name[placement["host"]]
+                base.update({"state": "pending_sync", "host": placement["host"],
+                             "ssh_host": placed.get("ssh_host") or placement["host"],
+                             "workspace": placement["workspace"]})
+            else:
+                base.update({"state": "queued"})
+            return self._create_job(base), 202, None
 
     def _create_job(self, base):
         key = base.get("idempotency_key") or ""
@@ -726,6 +728,10 @@ class Manager:
             return {"lease": lease, "cancel": cancels}, 200, None
 
     def _assign_queued(self, host, now):
+        with self._placement_lock:
+            self._assign_queued_locked(host, now)
+
+    def _assign_queued_locked(self, host, now):
         if host["status"] != "ready":
             return
         jobs = self.store.list_jobs()

@@ -31,7 +31,6 @@ ADAPTERS = {
         "image": DEFAULT_IMAGES["gradle"],
         "cmd": ["./gradlew", "test"],
         "cache": [".gradle-user=gradle-user"],
-        "env": {"GRADLE_USER_HOME": "/w/.gradle-user"},
         "timeout_s": 1800,
     },
     "pytest": {
@@ -375,7 +374,19 @@ def resolve(repo, *, cmd=None, image=None, where=None, host=None, timeout_s=None
         raise ProfileError("workdir must stay inside the repository")
     if selected_workdir in ("", "."):
         selected_workdir = "."
-    selected_env = clean_env(env if env is not None else selected.get("env", {}))
+    if env is not None:
+        selected_env = clean_env(env)
+    else:
+        merged_env = dict(base.get("env", {}))
+        merged_env.update(plan.get("env", {}))
+        if adapter == "gradle" and "GRADLE_USER_HOME" not in merged_env:
+            # Cache mounts live at <workspace>/.gradle-user. A relative path is
+            # resolved from the job cwd after `workdir`, so it works for Docker
+            # (/w), native workers (real workspace) and local fallbacks alike.
+            depth = len([part for part in selected_workdir.replace("\\", "/").split("/")
+                         if part not in ("", ".")])
+            merged_env["GRADLE_USER_HOME"] = ("../" * depth) + ".gradle-user"
+        selected_env = clean_env(merged_env)
     selected_services = clean_services(
         services if services is not None else selected.get("services", []))
     return {

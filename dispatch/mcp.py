@@ -26,8 +26,9 @@ INSTRUCTIONS = (
     "validate and submit return after submit/sync by default (wait=false). Poll status(job_id) or "
     "jobs(limit=..., repo=..., state=..., host=...) for compact summaries, and read logs(job_id, tail=...) "
     "only when needed. Pass wait=true for a blocking final summary on short jobs; optionally bound it "
-    "with wait_seconds. Blocking MCP waits are capped at 25 seconds so long jobs return a job id "
-    "to poll instead of hitting the client request timeout. "
+    "with wait_seconds. Remote MCP blocking poll waits default to a 25-second budget after submit/sync so "
+    "long remote jobs return a job id to poll; submit/sync itself is not interrupted and local-fallback "
+    "jobs still execute inline. "
     "submit accepts custom cmd/image; image defaults to auto-detection. macOS-only work (xcodebuild, "
     "iOS, CoreAudio/VST3/AU) can use a registered native macOS worker with needs=['darwin'] "
     "(image ignored); with no eligible host, where=auto falls back to local execution, while "
@@ -49,7 +50,8 @@ TOOLS = [
           "(wait=false); set wait=true for a compact final summary. `host` "
           "prefers that worker while healthy; a stale/offline pin falls back to a live "
           "worker or local execution. Auto falls back to local when no worker can take "
-          "the job; `where=remote` queues instead. Blocking waits are capped at 25 seconds. "
+          "the job; `where=remote` queues instead. Remote blocking poll waits use a 25-second budget "
+          "after submit/sync (local fallback executes inline). "
           "Supports `artifacts` globs (JUnit "
           "summary), `idempotency_key`, `cpus` and `memory_mb`.",
           {"repo_path": {"type": "string"},
@@ -68,13 +70,14 @@ TOOLS = [
            "host": {"type": "string"},
            "wait": {"type": "boolean", "description": "Wait for completion; default false."},
            "wait_seconds": {"type": "number",
-                            "description": "With wait=true, maximum seconds to block before returning a job id to poll."}},
+                            "description": "With wait=true, maximum seconds to wait for completion before returning a job id to poll (remote poll budget capped at 25s; local fallback runs inline)."}},
           ["repo_path"]),
     _tool("validate",
           "Validate a repository using .dispatch.toml or auto-detected defaults. Defaults: "
           "where=remote, wait=false (returns the queued job for status polling), needs=[linux], "
           "timeout=1800s. Use wait=true for a compact final summary. Supports idempotency_key. "
-          "Blocking waits are capped at 25 seconds. Overrides cmd/image/where/host/"
+          "Remote blocking poll waits use a 25-second budget after submit/sync; local fallback runs inline. "
+          "Overrides cmd/image/where/host/"
           "timeout_s/caches/cpus/memory_mb/artifacts.",
           {"repo_path": {"type": "string"},
            "cmd": {"type": "array", "items": {"type": "string"}},
@@ -92,7 +95,7 @@ TOOLS = [
            "idempotency_key": {"type": "string"},
            "wait": {"type": "boolean", "description": "Wait for completion; default false for validate."},
            "wait_seconds": {"type": "number",
-                            "description": "With wait=true, maximum seconds to block before returning a job id to poll."}},
+                            "description": "With wait=true, maximum seconds to wait for completion before returning a job id to poll (remote poll budget capped at 25s; local fallback runs inline)."}},
           ["repo_path"]),
     _tool("explain",
           "Show the resolved build plan for a repo without submitting a job: source, adapter, image, "

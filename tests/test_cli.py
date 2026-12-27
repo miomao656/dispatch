@@ -3,6 +3,7 @@ import json
 import base64
 import os
 import shlex
+import shutil
 import subprocess
 import tarfile
 import urllib.error
@@ -85,6 +86,41 @@ def test_tree_id_includes_staged_and_untracked_content(tmp_path):
     assert cli.tree_id(str(repo)) != nested_one
 
 
+def test_tree_id_hashes_ignored_nested_coverage_source(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args):
+        subprocess.run(["git", "-C", str(repo)] + list(args), check=True,
+                       capture_output=True, text=True)
+
+    git("init", "-q")
+    git("config", "user.email", "a@b.c")
+    git("config", "user.name", "a")
+    (repo / ".gitignore").write_text("coverage/\n*.tmp\n")
+    (repo / "coverage").mkdir()
+    (repo / "coverage" / "tracked.txt").write_text("root v1")
+    git("add", ".gitignore")
+    git("add", "-f", "coverage/tracked.txt")
+    git("commit", "-qm", "init")
+
+    nested = repo / "feature" / "coverage"
+    nested.mkdir(parents=True)
+    source = nested / "CoverageScreen.kt"
+    source.write_text("one")
+    one = cli.tree_id(str(repo))
+    source.write_text("two")
+    assert cli.tree_id(str(repo)) != one
+
+    # Tracked root coverage output is excluded from sync and tree identity,
+    # while ignored scratch files outside excluded names are synced and hashed.
+    baseline = cli.tree_id(str(repo))
+    (repo / "coverage" / "tracked.txt").write_text("root v2")
+    assert cli.tree_id(str(repo)) == baseline
+    (repo / "scratch.tmp").write_text("scratch")
+    assert cli.tree_id(str(repo)) != baseline
+
+
 def test_shell_command_preserves_argv_boundaries():
     assert runner_mod.shell_command("echo hi") == "echo hi"
     assert runner_mod.shell_command(["echo"]) == "echo"
@@ -150,22 +186,25 @@ def test_sync_tree_rsync_failure(monkeypatch):
         cli.sync_tree("/src", "worker-c", "/ws/job")
 
 
-def test_sync_tree_tar_fallback(monkeypatch):
+def test_sync_tree_tar_fallback(monkeypatch, tmp_path):
+    (tmp_path / "file.txt").write_text("x")
     fake, calls = _fake_subprocess(rsync=False)
     monkeypatch.setattr(runner_mod.subprocess, "run", fake)
-    assert cli.sync_tree("/src", "worker-c", "/ws/job") == "tar stream"
+    assert cli.sync_tree(str(tmp_path), "worker-c", "/ws/job") == "tar stream"
     tar_calls = [c for c in calls if isinstance(c, str) and c.startswith("tar")]
     assert tar_calls and "--no-same-owner" in tar_calls[0]
 
 
-def test_sync_tree_tar_failure(monkeypatch):
+def test_sync_tree_tar_failure(monkeypatch, tmp_path):
+    (tmp_path / "file.txt").write_text("x")
     fake, _ = _fake_subprocess(rsync=False, tar_rc=1)
     monkeypatch.setattr(runner_mod.subprocess, "run", fake)
     with pytest.raises(RuntimeError):
-        cli.sync_tree("/src", "worker-c", "/ws/job")
+        cli.sync_tree(str(tmp_path), "worker-c", "/ws/job")
 
 
-def test_sync_tree_tar_sets_copyfile_disable(monkeypatch):
+def test_sync_tree_tar_sets_copyfile_disable(monkeypatch, tmp_path):
+    (tmp_path / "file.txt").write_text("x")
     seen = {}
 
     def fake(cmd, **kwargs):
@@ -177,27 +216,70 @@ def test_sync_tree_tar_sets_copyfile_disable(monkeypatch):
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr(runner_mod.subprocess, "run", fake)
-    assert cli.sync_tree("/src", "worker-c", "/ws/job") == "tar stream"
+    assert cli.sync_tree(str(tmp_path), "worker-c", "/ws/job") == "tar stream"
     assert seen["env"]["COPYFILE_DISABLE"] == "1"
 
 
-def test_sync_tree_preserves_nested_coverage_source(monkeypatch):
+def test_sync_tree_preserves_nested_coverage_source(monkeypatch, tmp_path):
+    src = tmp_path / "repo"
+    src.mkdir()
+    (src / "a.txt").write_text("a")
+    (src / "coverage").mkdir()
+    (src / "coverage" / "root.txt").write_text("root")
+    (src / "build").mkdir()
+    (src / "build" / "out.txt").write_text("out")
+    (src / "feature" / "coverage").mkdir(parents=True)
+    (src / "feature" / "coverage" / "nested.kt").write_text("nested")
+
     fake, calls = _fake_subprocess()
     monkeypatch.setattr(runner_mod.subprocess, "run", fake)
-    assert cli.sync_tree("/src", "worker-c", "/ws/job") == "123 B"
+    assert cli.sync_tree(str(src), "worker-c", "/ws/job") == "123 B"
     rsync = next(c for c in calls if isinstance(c, list) and c[0] == "rsync")
     pairs = list(zip(rsync, rsync[1:]))
     assert ("--exclude", "/coverage") in pairs
     assert ("--exclude", "coverage") not in pairs
     assert ("--exclude", "build") in pairs
 
-    fake, calls = _fake_subprocess(rsync=False)
-    monkeypatch.setattr(runner_mod.subprocess, "run", fake)
-    assert cli.sync_tree("/src", "worker-c", "/ws/job") == "tar stream"
-    tar = next(c for c in calls if isinstance(c, str) and c.startswith("tar"))
-    assert "--exclude=./coverage" in tar
-    assert "--exclude=coverage" not in tar
-    assert "--exclude=build" in tar
+    seen = {}
+
+    def tar_fake(cmd, **kwargs):
+        seen.update(kwargs)
+        if isinstance(cmd, list) and cmd[0] == "ssh":
+            return SimpleNamespace(returncode=1 if "command -v rsync" in str(cmd) else 0)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(runner_mod.subprocess, "run", tar_fake)
+    assert cli.sync_tree(str(src), "worker-c", "/ws/job") == "tar stream"
+    members = seen["input"].split("\0")[:-1]
+    assert "feature/coverage/nested.kt" in members
+    assert "coverage/root.txt" not in members and "coverage" not in members
+    assert "build/out.txt" not in members and "build" not in members
+
+
+@pytest.mark.skipif(not shutil.which("tar"), reason="tar is not installed")
+def test_tar_member_list_roundtrip_preserves_nested_coverage(tmp_path):
+    src = tmp_path / "src"
+    (src / "coverage").mkdir(parents=True)
+    (src / "coverage" / "root.txt").write_text("root")
+    (src / "feature" / "coverage").mkdir(parents=True)
+    (src / "feature" / "coverage" / "nested.kt").write_text("nested")
+    (src / "build").mkdir()
+    (src / "build" / "out.txt").write_text("out")
+    members = runner_mod._sync_paths(str(src))
+    archive = tmp_path / "out.tar"
+    env = dict(os.environ, COPYFILE_DISABLE="1")
+    created = subprocess.run(
+        ["tar", "-C", str(src), "-cf", str(archive), "--null", "--no-recursion", "-T", "-"],
+        input="".join(name + "\0" for name in members), text=True,
+        capture_output=True, env=env)
+    assert created.returncode == 0, created.stderr
+    extracted = tmp_path / "extracted"
+    extracted.mkdir()
+    subprocess.run(["tar", "--no-same-owner", "-xf", str(archive), "-C", str(extracted)],
+                   check=True, env=env)
+    assert (extracted / "feature" / "coverage" / "nested.kt").read_text() == "nested"
+    assert not (extracted / "coverage").exists()
+    assert not (extracted / "build").exists()
 
 
 def test_run_cache_hit_returns_cached_result():

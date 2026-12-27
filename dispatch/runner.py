@@ -22,7 +22,7 @@ except ImportError:  # pragma: no cover - macOS/Linux have fcntl
 
 EXCLUDES = ["node_modules", "target", "build", ".dart_tool", ".gradle", ".venv",
             "__pycache__", "Pods", ".home", ".cargo", ".cache", ".npm", "dist",
-            "keystore", "*.keystore", "*.jks", "local.properties"]
+            ".gradle-user", "keystore", "*.keystore", "*.jks", "local.properties"]
 ROOT_EXCLUDES = ["coverage"]
 
 
@@ -38,6 +38,26 @@ def _excluded_path(name):
     return any(fnmatch.fnmatch(part, pattern) for part in parts for pattern in EXCLUDES)
 
 
+def _sync_paths(src):
+    """Relative member paths for the tar fallback, using the same exclusions."""
+    paths = []
+
+    def walk(rel_dir):
+        directory = os.path.join(src, rel_dir) if rel_dir else src
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                rel = entry.name if not rel_dir else rel_dir + "/" + entry.name
+                if _excluded_path(rel):
+                    continue
+                paths.append(rel)
+                if entry.is_dir(follow_symlinks=False):
+                    walk(rel)
+
+    walk("")
+    paths.sort()
+    return paths
+
+
 def tree_id(path):
     """Stable short hash of the working tree that will be synced."""
     def git(*args):
@@ -46,10 +66,12 @@ def tree_id(path):
                                   text=True, timeout=30).stdout
         except Exception:
             return ""
-    raw = (git("rev-parse", "HEAD") + git("diff", "HEAD", "--binary")
-           + git("status", "--porcelain"))
+    exclude_paths = [":(exclude)" + name for name in ROOT_EXCLUDES]
+    raw = (git("rev-parse", "HEAD")
+           + git("diff", "HEAD", "--binary", "--", ".", *exclude_paths)
+           + git("status", "--porcelain", "--", ".", *exclude_paths))
     digest = hashlib.sha256(raw.encode())
-    untracked = git("ls-files", "--others", "--exclude-standard", "-z")
+    untracked = git("ls-files", "--others", "-z")
     for name in sorted(filter(None, untracked.split("\0"))):
         if _excluded_path(name):
             continue
@@ -83,14 +105,14 @@ def sync_tree(src, host, workspace):
             if line.startswith("Total transferred file size:"):
                 return line.split(":", 1)[1].strip()
         return "rsync"
-    excludes = ["--exclude=%s" % name for name in EXCLUDES]
-    excludes += ["--exclude=./%s" % name for name in ROOT_EXCLUDES]
-    stream = "tar -C %s -cf - %s . | ssh %s %s" % (
-        shlex.quote(src.rstrip("/")), " ".join(excludes),
+    members = _sync_paths(src)
+    stream = "tar -C %s -cf - --null --no-recursion -T - | ssh %s %s" % (
+        shlex.quote(src.rstrip("/")),
         shlex.quote(host), shlex.quote("tar --no-same-owner -xf - -C " + workspace))
     env = os.environ.copy()
     env["COPYFILE_DISABLE"] = "1"       # macOS tar: do not turn xattrs into ._ AppleDouble files
-    done = subprocess.run(stream, shell=True, capture_output=True, text=True, env=env)
+    done = subprocess.run(stream, shell=True, capture_output=True, text=True, env=env,
+                          input="".join(name + "\0" for name in members))
     if done.returncode != 0:
         raise RuntimeError("tar sync failed: " + done.stderr[-400:])
     return "tar stream"
