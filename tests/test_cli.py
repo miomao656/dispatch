@@ -6,6 +6,7 @@ import shlex
 import shutil
 import subprocess
 import tarfile
+import time
 import urllib.error
 from types import SimpleNamespace
 
@@ -191,6 +192,52 @@ def test_http_json_http_error(monkeypatch):
 
     monkeypatch.setattr(cli.urllib.request, "urlopen", boom)
     assert cli.http_json("GET", "http://x/v1/jobs/1") == (404, {"error": "nope"})
+
+
+def test_doctor_reports_versions_and_stale_bridges(capsys):
+    ps_output = "\n".join([
+        "  123 Mon Jan  1 10:00:00 2024 /usr/bin/python -P -m dispatch.mcp",
+        "  456 Tue Jan  2 10:00:00 2024 python /x/dispatch-mcp",
+        "  789 Tue Jan  2 10:00:00 2024 python other.py",
+        "  bad line",
+        "  999 NotADate x y z python -m dispatch.mcp",
+    ])
+    newest = time.mktime(time.strptime("2024-01-01 12:00:00", "%Y-%m-%d %H:%M:%S"))
+
+    def old_hub(method, path):
+        assert (method, path) == ("GET", "/healthz")
+        return 200, {"version": "0.0.0"}
+
+    report = cli.doctor_report(old_hub, ps_output=ps_output, newest_mtime=newest)
+    assert report["hub_version"] == "0.0.0" and report["hub_matches"] is False
+    assert [b["pid"] for b in report["bridges"]] == [123, 456]
+    assert report["stale_bridges"] == [123] and report["ok"] is False
+    assert cli.cmd_doctor(old_hub, ps_output=ps_output, newest_mtime=newest) == 1
+    assert json.loads(capsys.readouterr().out)["stale_bridges"] == [123]
+
+    ok_hub = lambda method, path: (200, {"version": cli.__version__})
+    assert cli.doctor_report(ok_hub, ps_output="", newest_mtime=newest)["ok"] is True
+    assert cli.cmd_doctor(ok_hub, ps_output="", newest_mtime=newest) == 0
+    capsys.readouterr()
+
+    down = lambda method, path: (0, {"error": "down"})
+    report = cli.doctor_report(down, ps_output="", newest_mtime=newest)
+    assert report["error"] == "down" and report["ok"] is False
+    weird = lambda method, path: (500, "boom")
+    report = cli.doctor_report(weird, ps_output="", newest_mtime=newest)
+    assert report["error"] == "hub unreachable" and report["ok"] is False
+
+
+def test_doctor_defaults_and_ps_failure(monkeypatch):
+    ok_hub = lambda method, path: (200, {"version": cli.__version__})
+    report = cli.doctor_report(ok_hub, package_dir=__import__("os").path.dirname(cli.__file__))
+    assert report["hub_matches"] is True
+
+    def boom(*args, **kwargs):
+        raise OSError("no ps")
+
+    monkeypatch.setattr(cli.subprocess, "run", boom)
+    assert cli.doctor_report(ok_hub)["bridges"] == []
 
 
 def _fake_subprocess(rsync=True, rsync_rc=0, tar_rc=0):

@@ -2,11 +2,13 @@
 import argparse
 import json
 import os
+import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 
-from . import runner
+from . import __version__, runner
 from . import profile
 from .runner import EXCLUDES, sync_tree, tree_id  # re-exported for callers/tests
 
@@ -43,6 +45,72 @@ def http_json(method, url, body=None, token="", headers=None, timeout=90):
 
 def _wait(client, job_id, timeout, interval=0.5):
     return runner.wait_job(client, job_id, timeout, interval=interval)
+
+
+def _newest_source_mtime(package_dir):
+    newest = 0.0
+    for root, dirs, files in os.walk(package_dir):
+        dirs[:] = [name for name in dirs if name != "__pycache__"]
+        for name in files:
+            if name.endswith((".py", ".html", ".svg")):
+                newest = max(newest, os.path.getmtime(os.path.join(root, name)))
+    return newest
+
+
+def _running_bridges(ps_output, newest_mtime):
+    bridges = []
+    for line in ps_output.splitlines():
+        parts = line.split(None, 6)
+        if len(parts) < 7:
+            continue
+        command = parts[6]
+        if "dispatch.mcp" not in command and "dispatch-mcp" not in command:
+            continue
+        try:
+            started = time.mktime(time.strptime(" ".join(parts[1:6]),
+                                                "%a %b %d %H:%M:%S %Y"))
+        except ValueError:
+            continue
+        bridges.append({
+            "pid": int(parts[0]),
+            "started": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(started)),
+            "stale": started < newest_mtime,
+        })
+    return bridges
+
+
+def doctor_report(http, *, package_dir=None, ps_output=None, newest_mtime=None):
+    """Check hub/local version agreement and stale long-lived MCP bridges."""
+    package_dir = package_dir or os.path.dirname(os.path.abspath(__file__))
+    newest = _newest_source_mtime(package_dir) if newest_mtime is None else newest_mtime
+    if ps_output is None:
+        try:
+            ps_output = subprocess.run(
+                ["ps", "-eo", "pid=,lstart=,command="],
+                capture_output=True, text=True, timeout=10).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            ps_output = ""
+    bridges = _running_bridges(ps_output, newest)
+    code, health = http("GET", "/healthz")
+    hub_version = health.get("version") if isinstance(health, dict) and code == 200 else None
+    error = None if code == 200 else (
+        health.get("error") if isinstance(health, dict) else "hub unreachable")
+    return {
+        "version": __version__,
+        "hub_version": hub_version,
+        "hub_matches": hub_version == __version__,
+        "error": error,
+        "bridges": bridges,
+        "stale_bridges": [bridge["pid"] for bridge in bridges if bridge["stale"]],
+        "ok": code == 200 and hub_version == __version__
+              and not any(bridge["stale"] for bridge in bridges),
+    }
+
+
+def cmd_doctor(http, **kwargs):
+    report = doctor_report(http, **kwargs)
+    print(json.dumps(report, indent=2))
+    return 0 if report["ok"] else 1
 
 
 def _cli_env(entries):
@@ -147,6 +215,7 @@ def cmd_validate(args, client, run_job_fn=None):
 
 def main(argv=None, client=None):
     parser = argparse.ArgumentParser(prog="dispatch", description="agentic task runner manager CLI")
+    parser.add_argument("--version", action="version", version=__version__)
     parser.add_argument("--url", default=os.environ.get("DISPATCH_URL", "http://127.0.0.1:8129"))
     parser.add_argument("--token", default=os.environ.get("DISPATCH_TOKEN", ""))
     sub = parser.add_subparsers(dest="command", required=True)
@@ -181,6 +250,7 @@ def main(argv=None, client=None):
     sub.add_parser("metrics")
     sub.add_parser("hosts")
     sub.add_parser("images")
+    sub.add_parser("doctor", help="check hub/local versions and stale MCP bridges")
     explain = sub.add_parser("explain", help="print the resolved build plan")
     explain.add_argument("--repo", required=True)
     explain.add_argument("--image")
@@ -223,6 +293,11 @@ def main(argv=None, client=None):
                           "adapters": {name: spec["image"] for name, spec in profile.ADAPTERS.items()}},
                          indent=2))
         return 0
+    if args.command == "doctor":
+        doctor_http = http if client is not None else (
+            lambda method, path, body=None: http_json(
+                method, args.url.rstrip("/") + path, body, args.token, timeout=10))
+        return cmd_doctor(doctor_http)
     if args.command == "status":
         _, data = http("GET", "/v1/jobs/" + args.target)
         print(json.dumps(data, indent=2))

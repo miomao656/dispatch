@@ -29,6 +29,9 @@ jobs:
         run: python -m pip install -e ".[dev]"
       - name: test (coverage gate 95%)
         run: python -m pytest
+      - name: dashboard JS behavior (if node is available)
+        run: |
+          if command -v node >/dev/null 2>&1; then node tests/dashboard_js_test.mjs; fi
       - name: build
         run: |
           python -m pip install build

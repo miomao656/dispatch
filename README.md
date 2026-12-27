@@ -34,7 +34,7 @@ Install one role from a checkout (idempotent and env-driven):
 Or install the client package:
 
 ```bash
-uv tool install "git+https://github.com/miomao656/dispatch@v2.3.0"
+uv tool install "git+https://github.com/miomao656/dispatch@v2.4.0"
 ```
 
 `bootstrap.sh client` writes `~/.local/bin/dispatch` and `dispatch-mcp` wrappers that source
@@ -256,6 +256,9 @@ layout collapses to a single column on narrow screens.
 `dispatch metrics` emits Prometheus text; `dispatch host-rotate <name>` and `dispatch host-remove <name>` manage
 workers. If a worker dies with a job running, dispatch reroutes it to another live worker (the client re-syncs
 and continues) or, for auto jobs with no replacement, converts it to local execution; a second loss fails it.
+`dispatch doctor` compares the local CLI/package version with the hub `/healthz` version and flags long-lived
+`dispatch-mcp` bridge processes that started before the installed source changed; restart those sessions/reload
+the bridge after client-side deploys. `dispatch --version` and `dispatch-mcp --version` print the local version.
 
 If the old worker is known to be dead or gone, an operator can acknowledge its cancellation with
 `POST /v1/jobs/{id}/ack-cancel`, `dispatch ack-cancel <id>`, or MCP `ack_cancel(job_id)`. This is idempotent for an already acknowledged
@@ -370,7 +373,7 @@ The agent cleans up after every build; no cron or manual sweep is needed for nor
 | [docs/how-it-works.md](docs/how-it-works.md) | diagrams and explained states: placement, job lifecycle, heartbeats |
 | [docs/harness-integration.md](docs/harness-integration.md) | per-harness wiring, reload semantics and agent guidance |
 | [docs/harness-ux-research.md](docs/harness-ux-research.md) | research: simpler MCP and session flows for coding agents |
-| [USE-CASES.md](USE-CASES.md) | supported contract: 88 use cases → the test proving each |
+| [USE-CASES.md](USE-CASES.md) | supported contract: 90 use cases → the test proving each |
 | [docs/versioning.md](docs/versioning.md) | stable interfaces, SemVer and deprecation policy |
 | [CHANGELOG.md](CHANGELOG.md) | release history of user-visible changes |
 | [deploy/README.md](deploy/README.md) | generic hub, Docker, systemd and native worker deployment templates |

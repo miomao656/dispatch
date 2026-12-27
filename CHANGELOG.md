@@ -4,7 +4,7 @@ All notable user-visible changes are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and releases use
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [2.4.0] — 2026-12-27
 
 ### Fixed
 
@@ -33,6 +33,10 @@ All notable user-visible changes are recorded here. The format follows
 - A friendlier responsive dashboard: connection health, masked token input, summary filter cards, search,
   auto-refresh toggle, host load, copyable job ids and logs, clear empty/error states, and accessible status
   controls. The Job log / events card is now at the top of the dashboard.
+- `dispatch doctor` checks local/hub version agreement and flags stale long-lived `dispatch-mcp` bridge
+  processes; `dispatch --version` and `dispatch-mcp --version` report the installed version.
+- Dependency-free Node DOM-harness coverage for dashboard filters/search, safe job rendering, and log-request
+  race protection, wired into CI when Node is available.
 
 ## [2.3.0] — 2026-12-23
 

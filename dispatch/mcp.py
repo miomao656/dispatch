@@ -538,6 +538,9 @@ def serve(stdin=None, stdout=None, http=None):
 
 
 def main():  # pragma: no cover - entry point
+    if "--version" in sys.argv[1:]:
+        print(__version__)
+        return
     serve()
 
 
