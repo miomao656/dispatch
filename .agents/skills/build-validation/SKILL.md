@@ -36,6 +36,19 @@ Image examples: Rust/Linux `engine-ci:1.100.1`; Python `python:3.14-slim`; Node 
 Android `ghcr.io/cirruslabs/android-sdk:36`, or optional API-37 image `dispatch-android-sdk:37` built from
 `deploy/Dockerfile.android-sdk37` and loaded on the worker.
 
+## Harness tool surfaces
+
+- **DSH:** direct tools `mcp__dispatch__*` (`validate`, `explain`, `submit`, `retry`, `hosts`, …).
+- **pi / pi-web:** MCP is exposed through the `codemode` tool — call `tools.mcp__dispatch__hosts({})`,
+  `tools.mcp__dispatch__validate({repo_path})`, `tools.mcp__dispatch__retry({job_id, fix: true})`, etc.
+  `pi mcp list --json` shows `state: connected` and the 11 tool names.
+- **opencode:** MCP is exposed through its code-mode `execute` tool as `tools.dispatch.hosts()`,
+  `tools.dispatch.validate({repo_path})`, `tools.dispatch.retry({job_id, fix: true})`, etc.
+  `opencode mcp list` shows `✓ dispatch connected`.
+- **CLI:** `dispatch validate --repo PATH`, `dispatch explain --repo PATH`, `dispatch retry <id> --fix`.
+- Shared skills live in `~/.agents/skills` (DSH and opencode read this directly; pi/pi-web read
+  `~/.pi/agent/skills`, symlinked to `~/.agents/skills`).
+
 ## How
 
 1. `validate` with `repo_path` (absolute local path). It uses `.dispatch/build.json` schema 2 or

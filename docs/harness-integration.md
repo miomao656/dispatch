@@ -62,8 +62,24 @@ pi mcp add dispatch -- ~/.local/bin/dispatch-mcp
 pi mcp list          # dispatch: connected, 11 tools
 ```
 
-Stored in `~/.pi/agent/mcp.json` (global; `-l` for a project). Tools appear as `dispatch_submit`, `dispatch_status`,
-`dispatch_cancel`, `dispatch_retry`, `dispatch_hosts`.
+Stored in `~/.pi/agent/mcp.json` (global; `-l` for a project). `pi mcp list --json` reports `state: connected`
+and the 11 tool names; `pi mcp list` without `--json` shows `dispatch: connected, 11 tools (codemode, global)`.
+With the default `exposure: codemode`, the model does **not** get `dispatch_hosts` as a direct tool — it calls
+the `codemode` tool and uses `tools.mcp__dispatch__hosts({})`, `tools.mcp__dispatch__validate({repo_path})`,
+`tools.mcp__dispatch__retry({job_id, fix: true})`, etc.
+
+pi discovers skills only under `<agentDir>/skills` (default `~/.pi/agent/skills`, plus
+`~/.pi/agent-thor/skills` for the alternate profile). Link the shared directory once:
+
+```sh
+ln -sfn ~/.agents/skills ~/.pi/agent/skills
+ln -sfn ~/.agents/skills ~/.pi/agent-thor/skills   # if the agent-thor profile is used
+```
+
+Verify in a fresh one-shot with a local model: the system prompt's `<skills>` section should list
+`build-validation` at `/Users/you/.pi/agent/skills/build-validation/SKILL.md`, and
+`pi --provider local --model mistral-5-nano --thinking off --no-session --mode json -p 'Use codemode: return await tools.mcp__dispatch__hosts({});'`
+should emit a `tool_execution_start` for `mcp__dispatch__hosts` and return the worker names.
 
 ## opencode
 
@@ -75,6 +91,28 @@ opencode mcp list    # ✓ dispatch connected
 Stored under `mcp.servers.dispatch` in `~/.config/opencode/opencode.json` (back up before hand-editing; prefer the
 CLI, which writes the schema-correct entry).
 
+`opencode mcp list` reports `✓ dispatch connected` once `opencode serve --service` is up (the first seconds
+after the service starts may say `No MCP servers configured`; re-run). The service log shows
+`mcp connected server=dispatch tools=11`. MCP tools are exposed through opencode's code-mode `execute` tool as
+`tools.dispatch.hosts()`, `tools.dispatch.validate({repo_path})`, `tools.dispatch.retry({job_id, fix: true})`,
+etc. Opencode watches `~/.agents/skills` directly, so `build-validation` is available without a symlink.
+
+## pi-web
+
+pi-web (`com.miomao.pi-web` LaunchAgent, `:30141`) reads pi's `~/.pi/agent/mcp.json` and the same
+`~/.pi/agent/skills` directory, so the `~/.pi/agent/skills` link above covers it. Check connection without a
+browser session (API uses Basic auth `pi:<PI_WEB_PASSWORD>` from `~/.config/pi-web/env`):
+
+```sh
+curl -sS -u "pi:$PW" http://127.0.0.1:30141/api/mcp    # servers list: dispatch enabled/validated
+curl -sS -u "pi:$PW" -H 'Content-Type: application/json' -X POST \
+  -d '{"scope":"global","name":"dispatch"}' http://127.0.0.1:30141/api/mcp/test
+# → state=connected, toolCount=11, serverInfo.version=2.6.0
+```
+
+After changing `~/.pi/agent/mcp.json` or skills, restart with
+`launchctl kickstart -k gui/$(id -u)/com.miomao.pi-web`.
+
 ## Instructions (the "skill" part)
 
 MCP only exposes tools; the harness still has to know when to reach for them:
@@ -83,12 +121,15 @@ MCP only exposes tools; the harness still has to know when to reach for them:
 |---|---|---|
 | DSH | `~/.dsh/AGENTS.md` → `~/.config/opencode/AGENTS.md` (symlink) | "Build validation — dispatch" block + the `build-validation` skill |
 | pi | `~/.pi/agent/AGENTS.md` | same block |
+| pi | `~/.pi/agent-thor/AGENTS.md` (alternate profile) | symlink to `~/.pi/agent/AGENTS.md`; skills via `~/.pi/agent-thor/skills` |
 | opencode | `~/.config/opencode/AGENTS.md` | same block (shared with DSH) |
+| pi-web | pi's agent dir (`~/.pi/agent/AGENTS.md` + `skills/`) | same block and skills as pi |
 
 The canonical playbook lives in the repo at `.agents/skills/build-validation/SKILL.md`. The AGENTS blocks are
 the always-on trigger: they name the harness-specific tools (`mcp__dispatch__*` for DSH, `dispatch_*` for
-pi/opencode), require dispatch for Linux-capable builds/tests over ~5 s, call out the macOS-only exception and
-image examples, and point to the skill for the full workflow.
+pi/opencode via codemode namespaces), require dispatch for Linux-capable builds/tests over ~5 s, call out the
+macOS-only exception and image examples, and point to the skill for the full workflow. Shared rules also cover
+the failure-hint/`retry --fix` flow and dashboard `sync-agent` requirement.
 
 ## Removing or rotating
 
