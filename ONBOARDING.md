@@ -20,7 +20,7 @@ You need the hub URL (`http://hub.example:8129`) and a **client token** (ask the
 
 ```sh
 # 1. install the client CLI + MCP bridge (pick one)
-uv tool install "git+https://github.com/miomao656/dispatch@v2.4.1"
+uv tool install "git+https://github.com/miomao656/dispatch@v2.5.0"
 # or from a checkout:  ./bootstrap.sh client
 
 # 2. point it at the hub
@@ -104,8 +104,8 @@ See [How dispatch works](docs/how-it-works.md) for placement and lifecycle diagr
 
 | Check | Expected |
 |---|---|
-| `curl -s $DISPATCH_URL/healthz` | `{"ok": true, "version": "2.4.1"}` |
-| `dispatch --version` / `dispatch-mcp --version` | `2.4.1` |
+| `curl -s $DISPATCH_URL/healthz` | `{"ok": true, "version": "2.5.0"}` |
+| `dispatch --version` / `dispatch-mcp --version` | `2.5.0` |
 | `dispatch doctor` | exit 0; `hub_matches: true`; `stale_bridges: []` |
 | `dispatch hosts` | live workers `ready`; a stopped worker is `stale` (not eligible) |
 | First job | `exit=0 state=done`, log readable with `dispatch logs`, `cache_hit=False` |
@@ -124,7 +124,8 @@ See [How dispatch works](docs/how-it-works.md) for placement and lifecycle diagr
 | Job stuck in `pending_sync` | The CLI/bridge could not reach the worker over SSH; check SSH reachability and run again. |
 | I can't cancel a `local` job in the dashboard | `local` runs on the requesting device; stop it there. Use `--where remote` when you need hub-managed cancellation. |
 | `Permission denied` inside a job | The synced tree is owned by another uid — sync again with the current CLI version. |
-| `dispatch-android-sdk:37` not found | Build it from `deploy/Dockerfile.android-sdk37` and load it on the worker; or use the default `:36` image and install API 37 in setup. |
+| `dispatch-android-sdk:37` not found | Build it from `deploy/Dockerfile.android-sdk37` and load it on the worker; or use the default `:36` image and declare the needed SDK packages with the plan's `install` field. |
+| SDK/system package missing inside a job (for example `platforms;android-37.1`) | Add an `install` command to `.dispatch/build.json` (for example `sdkmanager --install 'platforms;android-37.1'`); the worker bakes and caches a `dispatch-deps:<hash>` image on first use. `setup` runs unprivileged and cannot write root-owned SDK directories. |
 
 ## Where to go next
 

@@ -30,13 +30,13 @@ or receive the values explicitly.
 
 ```sh
 rsync -a --exclude .venv --exclude .git ~/projects/dispatch/ worker-docker:~/dispatch/
-ssh worker-docker 'cd ~/dispatch && docker build -f Dockerfile.agent -t dispatch-agent:2.4.1 .'
+ssh worker-docker 'cd ~/dispatch && docker build -f Dockerfile.agent -t dispatch-agent:2.5.0 .'
 ssh worker-docker 'docker run -d --name dispatch-agent --restart unless-stopped \
   -v /var/run/docker.sock:/var/run/docker.sock \
   -v /home/worker/dispatch/ws:/home/worker/dispatch/ws \
   -v /home/worker/dispatch/cache:/home/worker/dispatch/cache \
   --env-file /home/worker/dispatch/agent.env \
-  dispatch-agent:2.4.1 --name worker-docker --server http://hub.example:8129 \
+  dispatch-agent:2.5.0 --name worker-docker --server http://hub.example:8129 \
   --slots 3 --uid 1000 \
   --cache-root /home/worker/dispatch/cache --workspace-root /home/worker/dispatch/ws'
 ```
@@ -45,7 +45,9 @@ ssh worker-docker 'docker run -d --name dispatch-agent --restart unless-stopped 
 from its environment, so the token is not in `docker inspect` argv/`ps`.
 
 The agent image tag should match the dispatch release you are deploying. The agent code itself changes rarely;
-worker-only fixes can also be applied by recreating the container with the same image and args.
+worker-only fixes can also be applied by recreating the container with the same image and args. Release 2.5.0
+adds cached dependency-image builds (`install` in the build plan), so workers need an agent image built from
+2.5.0 or later to run plans that declare it.
 
 ### Optional: Android API-37 worker image
 
@@ -67,6 +69,22 @@ can then use `"image": "dispatch-android-sdk:37"` with `workdir: androidApp` and
 per-job SDK copy or `sdkmanager` setup is needed. See the Gradle/Android example in the
 [main README](../README.md#gradle-and-android). The built-in default image remains `android-sdk:36` for
 portable defaults.
+
+The image's SDK directory is root-owned and read-only for job uid 1000, so a build that targets an SDK package
+not baked into the image (for example `compileSdk = 37`, `compileSdkMinor = 1`, which needs
+`platforms;android-37.1`) must declare it in the plan's `install` list instead of relying on AGP's in-job SDK
+installer:
+
+```json
+"install": [
+  "/opt/android-sdk-linux/cmdline-tools/latest/bin/sdkmanager --sdk_root=/opt/android-sdk-linux --install 'platforms;android-37.1'"
+]
+```
+
+On first use the worker runs those commands as root in a generated Docker build, tags the result as a cached
+`dispatch-deps:<hash>` image, and reuses it for later jobs on that host. Add `'build-tools;37.0.0'` to the same
+`sdkmanager` invocation when the project needs it. See the main README's Gradle/Android section for the full
+plan.
 
 ## systemd worker (Linux, root)
 
@@ -105,8 +123,8 @@ workspaces and orphan `dispatch.managed=1` containers are swept while jobs run, 
 ## Verify after deploying
 
 ```sh
-curl -s http://hub.example:8129/healthz      # {"ok": true, "version": "2.4.1"}
-dispatch --version                           # 2.4.1
+curl -s http://hub.example:8129/healthz      # {"ok": true, "version": "2.5.0"}
+dispatch --version                           # 2.5.0
 dispatch doctor                              # local/hub versions match; no stale MCP bridges
 dispatch hosts                               # workers ready
 dispatch run --repo ~/projects/dispatch --image python:3.14 -- 'python3 -m pytest -q'

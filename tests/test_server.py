@@ -868,6 +868,7 @@ def test_env_services_validation(http_call):
     service = {"name": "db", "image": "postgres:18", "ready": "pg_isready"}
     for field, value in (
             ("env", []), ("env", {"BAD-NAME": "x"}), ("env", {"A": 1}),
+            ("install", "x"), ("install", [1]), ("install", [""]),
             ("services", {}), ("services", [1]),
             ("services", [dict(service, unknown=True)]),
             ("services", [dict(service, name="Bad")]),
@@ -924,6 +925,85 @@ def test_manager_cache_key_includes_env_and_services(manager):
     assert missed["cache_hit"] == 0
     hit, _, _ = manager.submit(dict(SPEC, env={"A": "one"}))
     assert hit["cache_hit"] == 1
+
+
+def test_install_lease_public_and_retry(http_call, host, manager):
+    install = ["sdkmanager --install 'platforms;android-37.1'"]
+    code, job = http_call("POST", "/v1/jobs", dict(
+        SPEC, tree_id="install-plan", install=install))
+    assert code == 202
+    stored = manager.store.get_job(job["id"])
+    assert json.loads(stored["install"]) == install
+    public = http_call("GET", "/v1/jobs/" + job["id"])[1]
+    assert public["install"] == install
+    http_call("POST", "/v1/jobs/%s/ready" % job["id"], {})
+    beat = http_call("POST", "/v1/hosts/worker-c/heartbeat", {"running": [], "protocol": 2},
+                     hdr(host["token"]))[1]
+    assert beat["lease"]["install"] == install and beat["lease"]["generation"] == 1
+    http_call("POST", "/v1/attempts/%s/finish" % job["id"], {"exit": 0}, hdr(host["token"]))
+    http_call("POST", "/v1/jobs/%s/retry" % job["id"], {})
+    retried = manager.store.get_job(job["id"])
+    assert json.loads(retried["install"]) == install and retried["generation"] == 2
+    http_call("POST", "/v1/hosts/worker-c/heartbeat", {"running": [], "protocol": 2},
+              hdr(host["token"]))
+    http_call("POST", "/v1/jobs/%s/ready" % job["id"], {})
+    second = http_call("POST", "/v1/hosts/worker-c/heartbeat", {"running": [], "protocol": 2},
+                       hdr(host["token"]))[1]["lease"]
+    assert second["install"] == install and second["generation"] == 2
+
+
+def test_manager_cache_key_includes_install(manager):
+    now = time.time()
+    manager.store.create_job({
+        "id": "cached-install", "repo": SPEC["repo"], "cmd": json.dumps(SPEC["cmd"]),
+        "image": SPEC["image"], "needs": json.dumps(sorted(SPEC["needs"])),
+        "tree_id": SPEC["tree_id"], "install": json.dumps(["apt-get update"]),
+        "state": "done", "exit_code": 0, "updated": now,
+    })
+    missed, _, _ = manager.submit(dict(SPEC, install=["apt-get install -y jq"]))
+    assert missed["cache_hit"] == 0
+    hit, _, _ = manager.submit(dict(SPEC, install=["apt-get update"]))
+    assert hit["cache_hit"] == 1
+
+
+def test_install_placement_requires_docker_and_rejects_local(http_call, manager):
+    install = ["apt-get update"]
+    code, native = http_call("POST", "/v1/hosts", {"name": "native-install",
+                                                    "labels": ["linux"]})
+    assert code == 201
+    http_call("POST", "/v1/hosts/native-install/heartbeat",
+              {"running": [], "backend": "native"}, hdr(native["token"]))
+    code, queued = http_call("POST", "/v1/jobs", dict(
+        SPEC, tree_id="install-native", install=install))
+    assert code == 202 and queued["state"] == "queued"
+    code, error = http_call("POST", "/v1/jobs", dict(
+        SPEC, tree_id="install-local", where="local", install=install))
+    assert code == 400 and error["error"] == "install requires a Docker worker"
+    # A legacy/manual ready install job must never be leased to a native host.
+    now = time.time()
+    manager.store.create_job({
+        "id": "native-install-ready", "repo": "install-repo", "cmd": json.dumps(SPEC["cmd"]),
+        "image": SPEC["image"], "needs": '["linux"]', "tree_id": "t",
+        "caches": "[]", "requested": "auto", "state": "ready", "host": "native-install",
+        "workspace": "/ws/native-install-ready", "install": json.dumps(install),
+        "timeout_s": 60, "created": now, "updated": now,
+    })
+    assert http_call("POST", "/v1/hosts/native-install/heartbeat",
+                     {"running": [], "backend": "native"},
+                     hdr(native["token"]))[1]["lease"] is None
+    http_call("POST", "/v1/hosts/native-install/heartbeat",
+              {"running": [], "backend": "native"}, hdr(native["token"]))
+    assert manager.store.get_job(queued["id"])["state"] == "queued"
+    code, docker = http_call("POST", "/v1/hosts", {"name": "docker-install",
+                                                    "labels": ["linux"]})
+    assert code == 201
+    http_call("POST", "/v1/hosts/docker-install/heartbeat",
+              {"running": [], "backend": "docker"}, hdr(docker["token"]))
+    assert manager.store.get_job(queued["id"])["state"] == "pending_sync"
+    http_call("POST", "/v1/jobs/%s/ready" % queued["id"], {})
+    lease = http_call("POST", "/v1/hosts/docker-install/heartbeat", {"running": []},
+                      hdr(docker["token"]))[1]["lease"]
+    assert lease["install"] == install and lease["generation"] == 1
 
 
 def test_repo_path_and_job_filter_validation(manager, http_call, monkeypatch):
@@ -1062,6 +1142,26 @@ def test_reaper_service_job_waits_for_docker_and_increments_generation(manager):
     assert manager.store.get_job("bld-service-retry")["state"] == "pending_sync"
 
 
+def test_reaper_install_job_waits_for_docker_and_increments_generation(manager):
+    manager.store.add_host("worker-c", ["linux"], 1, "t1", 1000, "/ws")
+    manager.store.add_host("worker-a", ["linux"], 1, "t2", 1000, "/ws", backend="native")
+    manager.store.touch_host("worker-c", 1000)
+    manager.store.touch_host("worker-a", 1000)
+    manager.store.create_job({
+        "id": "bld-install-retry", "repo": "r", "cmd": '["x"]', "image": "i",
+        "needs": '["linux"]', "requested": "auto", "tree_id": "t", "caches": "[]",
+        "install": json.dumps(["apt-get update"]), "state": "running", "host": "worker-c",
+        "workspace": "/ws/bld-install-retry", "timeout_s": 60, "created": 1,
+        "updated": 1, "lease_until": 1, "attempts": 0})
+    changed = manager.reap(now=100)
+    assert changed[0]["state"] == "queued" and changed[0]["host"] is None
+    assert changed[0]["generation"] == 2
+    manager.store.add_host("worker-d", ["linux"], 1, "t3", 1000, "/ws")
+    manager.store.touch_host("worker-d", time.time())
+    manager.heartbeat({"running": [], "protocol": 2}, "worker-d")
+    assert manager.store.get_job("bld-install-retry")["state"] == "pending_sync"
+
+
 def test_public_metadata_handles_legacy_invalid_values(manager):
     def create(job_id, **over):
         base = {"id": job_id, "repo": "r", "cmd": "[]", "image": "i",
@@ -1069,12 +1169,14 @@ def test_public_metadata_handles_legacy_invalid_values(manager):
         base.update(over)
         return manager.store.create_job(base)
 
-    first = create("legacy-invalid", env="not-json", services="{}", services_state="bad")
+    first = create("legacy-invalid", env="not-json", services="{}", services_state="bad",
+                   install="bad")
     second = create("legacy-shapes", env="[]",
                     services='[1, {"name": "db", "env": ["secret"]}]')
     first_public = manager.public(first)
     assert first_public["env_keys"] == [] and first_public["services"] == []
     assert first_public["service_status"] == []
+    assert first_public["install"] == []
     second_public = manager.public(second)
     assert second_public["env_keys"] == []
     assert second_public["services"] == [{

@@ -31,7 +31,9 @@ friendly dashboard with the Job log / events card at the top, `dispatch doctor`/
 `.gradle-user` caching, and detached MCP follow-up execution: `wait=true` waits up to 25 s (MCP HTTP 30 s)
 and then returns the job id to poll while sync/local work continues in `dispatch.follow`; `where=auto` with
 `wait=true` is placed as `remote`. 2.4.1 adds the optional `deploy/Dockerfile.android-sdk37` worker image
-recipe and refreshes the docs.
+recipe and refreshes the docs. 2.5.0 adds the build-plan `install` field (CLI `--install`, MCP tool schemas)
+for root dependency-install commands baked once into a cached worker image via generated `docker build`;
+install jobs require a Docker worker and are part of the result-cache identity.
 
 ## Not part of the compatibility promise
 
@@ -57,3 +59,4 @@ minor releases add backward-compatible behavior, and major releases may change s
 | 2.2.0 | Build-plan `env`, Docker `services` sidecars, aggregate CPU/memory budgets. |
 | 2.3.0 | Service-aware placement/health, retry generations, `ack_cancel`, `--service`, artifact retry safety. |
 | 2.4.x | Coverage/tar sync fixes, Gradle cache default, LRU placement, friendlier dashboard, detached MCP wait helper, `doctor`/`--version`, optional Android API-37 image recipe. |
+| 2.5.x | Build-plan `install` for root dependency installation baked into a cached worker image (`dispatch-deps:<hash>`). |

@@ -473,6 +473,17 @@ def test_run_cli_service_flag_forwarding_and_validation():
             cli.cmd_run(run_args(service=[entry]), client)
 
 
+def test_run_cli_install_flag_forwarding_and_validation():
+    client = FakeClient([(202, {"id": "bld-1", "state": "done", "cache_hit": False,
+                                "exit_code": 0})])
+    assert cli.cmd_run(
+        run_args(install=["apt-get update", "apt-get install -y jq"]), client) == 0
+    assert client.calls[0][2]["install"] == [
+        "apt-get update", "apt-get install -y jq"]
+    with pytest.raises(ValueError):
+        cli.cmd_run(run_args(install=[""]), client)
+
+
 def test_run_local_job_timeout_reports_124(monkeypatch):
     client = FakeClient([(202, {"id": "bld-1", "state": "local", "cache_hit": False}),
                          (200, {}),

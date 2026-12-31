@@ -16,7 +16,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from . import __version__, scheduler
 from .artifacts import parse_bundle
-from .profile import ProfileError, clean_env, clean_services
+from .profile import ProfileError, clean_env, clean_install, clean_services
 from .store import TERMINAL, Store
 
 DEFAULTS = {
@@ -266,6 +266,7 @@ class Manager:
         try:
             env = clean_env(spec["env"] if "env" in spec else {})
             services = clean_services(spec["services"] if "services" in spec else [])
+            install = clean_install(spec["install"] if "install" in spec else [])
         except ProfileError as exc:
             return None, 400, {"error": str(exc)}
         needs = spec.get("needs") or []
@@ -281,6 +282,8 @@ class Manager:
             return None, 400, {"error": "where must be auto, local or remote"}
         if where == "local" and services:
             return None, 400, {"error": "services require a Docker worker"}
+        if where == "local" and install:
+            return None, 400, {"error": "install requires a Docker worker"}
         requested_host = spec.get("host") or ""
         if not isinstance(requested_host, str):
             return None, 400, {"error": "host must be a string"}
@@ -339,6 +342,7 @@ class Manager:
         needs_json = json.dumps(sorted(needs))
         env_json = json.dumps(env, sort_keys=True)
         services_json = json.dumps(services, sort_keys=True)
+        install_json = json.dumps(install)
         caches_json = json.dumps(caches, sort_keys=True)
         if idem:
             existing = self.store.find_idempotent(idem)
@@ -347,12 +351,12 @@ class Manager:
         cached = (None if artifacts else self.store.find_cache(
             spec.get("tree_id", ""), cmd_json, image, needs_json, now,
             self.cfg["cache_ttl"], repo, env_json, services_json,
-            caches_json, cpus, memory_mb))
+            caches_json, cpus, memory_mb, install_json))
         base = {
             "id": job_id, "repo": repo, "repo_path": repo_path,
             "cmd": cmd_json, "image": image,
             "needs": needs_json,
-            "env": env_json, "services": services_json,
+            "env": env_json, "services": services_json, "install": install_json,
             "requested": where,
             "requested_host": requested_host,
             "tree_id": spec.get("tree_id") or "",
@@ -377,7 +381,7 @@ class Manager:
             last_used = _last_used_by_host(jobs)
             placement = scheduler.decide(
                 {"needs": needs, "where": where, "repo": repo, "host": requested_host,
-                 "services": bool(services), "generation": 1},
+                 "services": bool(services), "install": bool(install), "generation": 1},
                 hosts, running, now, self.cfg["staleness"], self.cfg["workspace_root"],
                 job_id, busy, last_used)
             host_by_name = {host["name"]: host for host in hosts}
@@ -754,6 +758,7 @@ class Manager:
                     "where": job["requested"] or "auto", "repo": job["repo"],
                     "host": job["requested_host"] or "",
                     "services": bool(json.loads(job.get("services") or "[]")),
+                    "install": bool(json.loads(job.get("install") or "[]")),
                     "generation": int(job.get("generation") or 1)}
             candidates = [host for host in live_hosts
                           if job["id"] not in reported.get(host["name"], ())]
@@ -790,7 +795,8 @@ class Manager:
                 continue
             if job["repo"] in busy:
                 continue
-            if (json.loads(job.get("services") or "[]")
+            if ((json.loads(job.get("services") or "[]")
+                 or json.loads(job.get("install") or "[]"))
                     and host.get("backend", "native") != "docker"):
                 continue
             with self._attempt_lock:
@@ -823,6 +829,7 @@ class Manager:
                     "timeout_s": job["timeout_s"],
                     "env": json.loads(job.get("env") or "{}"),
                     "services": json.loads(job.get("services") or "[]"),
+                    "install": json.loads(job.get("install") or "[]"),
                     "caches": json.loads(job["caches"] or "[]"),
                     "artifact_patterns": json.loads(job["artifact_patterns"] or "[]"),
                     "cpus": job.get("cpus"), "memory_mb": job.get("memory_mb"),
@@ -1024,9 +1031,11 @@ class Manager:
         busy = {host["name"]: scheduler.repo_busy(jobs, host["name"]) for host in hosts}
         last_used = _last_used_by_host(jobs)
         services = bool(json.loads(job.get("services") or "[]"))
+        install = bool(json.loads(job.get("install") or "[]"))
+        needs_docker = services or install
         generation = int(job.get("generation") or 1) + 1
         spec = {"needs": json.loads(job["needs"] or "[]"), "repo": job["repo"],
-                "services": services, "generation": generation}
+                "services": services, "install": install, "generation": generation}
         host = scheduler.pick_host(hosts, spec, running, now, self.cfg["staleness"], busy,
                                    last_used=last_used)
         if host:
@@ -1043,8 +1052,9 @@ class Manager:
             return {"state": "failed", "attempts": 1, "lease_until": 0,
                     "error": "infra: lost lease; no replacement worker",
                     "finished_at": now}
-        if services:
-            # A sidecar job must wait for a Docker worker, never run locally.
+        if needs_docker:
+            # Sidecars and dependency installs must wait for a Docker worker,
+            # never run locally.
             return {"state": "queued", "host": None, "workspace": None, "ssh_host": "",
                     "attempts": 1, "lease_until": 0, "synced_at": None,
                     "started_at": None, "finished_at": None,
@@ -1166,6 +1176,8 @@ class Manager:
         out["cmd"] = json.loads(job["cmd"])
         out["needs"] = json.loads(job["needs"] or "[]")
         out["caches"] = json.loads(job["caches"] or "[]")
+        raw_install = _json_load(job.get("install"), "[]")
+        out["install"] = raw_install if isinstance(raw_install, list) else []
         env = _json_load(job.get("env"), "{}")
         if not isinstance(env, dict):
             env = {}

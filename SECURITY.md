@@ -20,6 +20,12 @@ RBAC, multi-tenancy, audit log, or rate limiting.
 - Only run trusted repositories and commands. Docker workers drop capabilities, use a non-root user and avoid
   mounting the Docker socket into jobs, but the **native backend has no container isolation** and runs on the
   worker with the agent's user permissions.
+- Build-plan `install` commands are repository-controlled. They run as root (`USER root`) in a generated
+  `docker build` derived from the plan's base image, with plan `env` passed as build args and a temporary
+  build context containing only the generated Dockerfile (no workspace, caches or Docker socket). The
+  result is tagged on the worker as `dispatch-deps:<hash>` and reused by matching plans; jobs run
+  unprivileged in it. Only run trusted repositories; `install` is refused on native workers and local
+  fallbacks.
 - Local fallback (`state=local`) executes on the requesting device. The hub cannot stop that process; use
   `where=remote` when jobs must be hub-managed and cancellable.
 - The detached `dispatch.follow` helper used by bounded MCP waits runs on the requester with the same

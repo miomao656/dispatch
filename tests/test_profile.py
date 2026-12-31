@@ -31,6 +31,9 @@ def test_check_rejects_invalid_values():
         ("image", ""), ("where", "bad"), ("host", ""),
         ("cmd", []), ("cmd", ["x", 1]), ("cache", "x"),
         ("artifacts", [1]), ("needs", [""]),
+        ("install", "x"), ("install", [1]), ("install", [""]),
+        ("install", ["x\x00y"]), ("install", ["x" * 8193]),
+        ("install", ["x"] * 33),
         ("timeout_s", 0), ("timeout_s", True), ("memory_mb", -1),
         ("cpus", 0), ("cpus", "1"),
     ]
@@ -120,7 +123,7 @@ def test_resolve_overrides_profile_and_detection(tmp_path):
         "host": "worker-c", "timeout": 10, "caches": [{"path": "x", "key": "y"}],
         "artifacts": ["a"], "needs": ["linux"], "cpus": 2, "memory_mb": 512,
         "adapter": None, "source": "none", "schema": 1, "setup": [],
-        "workdir": ".", "test_summary": None, "env": {}, "services": [],
+        "install": [], "workdir": ".", "test_summary": None, "env": {}, "services": [],
     }
 
 
@@ -191,6 +194,24 @@ def test_build_json_plan_adapter_and_setup_workdir(tmp_path):
     assert out["caches"] == [{"path": "target", "key": "rust-target"}]
     # workdir/setup are folded into a shell command only when needed
     assert profile._effective_cmd(["echo", "x"], [], ".") == ["echo", "x"]
+
+
+def test_install_commands_are_validated_and_resolved(tmp_path):
+    assert profile.clean_install([]) == []
+    assert profile.clean_install(["apt-get update", "sdkmanager x"]) == [
+        "apt-get update", "sdkmanager x"]
+    for bad in ("x", [1], [""], [" "], ["x\x00y"], ["x" * 8193], ["x"] * 33):
+        with pytest.raises(profile.ProfileError):
+            profile.clean_install(bad)
+    (tmp_path / ".dispatch").mkdir()
+    plan = {"schema": 2, "cmd": ["echo", "ok"], "image": "img",
+            "install": ["apt-get update && apt-get install -y jq"]}
+    (tmp_path / ".dispatch" / "build.json").write_text(json.dumps(plan))
+    resolved = profile.resolve(tmp_path)
+    assert resolved["install"] == ["apt-get update && apt-get install -y jq"]
+    assert profile.resolve(tmp_path, install=[])["install"] == []
+    redacted = profile.redact_plan(resolved)
+    assert redacted["install"] == resolved["install"]
 
 
 def test_build_json_validation_errors(tmp_path):

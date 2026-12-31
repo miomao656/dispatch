@@ -1058,6 +1058,11 @@ def test_native_services_rejected_and_env_forwarded(tmp_path, monkeypatch):
     assert agent.execute(data) == 125
     logs = "".join(body.get("chunk", "") for path, body in posts if path.endswith("/log"))
     assert "services require the docker backend" in logs
+    data.pop("services")
+    data["install"] = ["apt-get update"]
+    assert agent.execute(data) == 125
+    logs = "".join(body.get("chunk", "") for path, body in posts if path.endswith("/log"))
+    assert "install requires the docker backend" in logs
     seen = {}
 
     def fake_native(cmd, cwd, on_line, timeout=None, on_proc=None, env=None):
@@ -1065,7 +1070,7 @@ def test_native_services_rejected_and_env_forwarded(tmp_path, monkeypatch):
         return 0
 
     monkeypatch.setattr(agent_mod, "_native_runner", fake_native)
-    data.pop("services")
+    data.pop("install")
     data["env"] = {"A": "one"}
     assert agent.execute(data) == 0
     assert seen["env"] == {"A": "one"}
@@ -2163,3 +2168,202 @@ def test_ready_probe_output_never_reaches_posts_or_logs(tmp_path):
     assert secret not in serialized and "stderr-" + secret not in serialized
     logs = "".join(body.get("chunk", "") for path, body in posts if path.endswith("/log"))
     assert secret not in logs and "readiness probe failed" in logs
+
+
+def test_install_dockerfile_build_cmd_and_image_tag():
+    for bad in ("--bad", "", "bad image"):
+        with pytest.raises(ValueError, match="invalid image"):
+            agent_mod.install_dockerfile(bad, ["echo hi"])
+    with pytest.raises(ValueError):
+        agent_mod.install_dockerfile("img", ["bad\x00cmd"])
+    dockerfile = agent_mod.install_dockerfile(
+        "img", ["echo one", "echo two"], {"B": "2", "A": "1"})
+    assert dockerfile.splitlines() == [
+        "FROM img",
+        "USER root",
+        "ARG A",
+        "ARG B",
+        'RUN ["sh", "-c", "set -e; echo one\\necho two"]',
+    ]
+    tag = agent_mod.install_image_tag("sha256:base", ["echo one"], {"A": "1"})
+    assert tag.startswith("dispatch-deps:") and len(tag) == len("dispatch-deps:") + 16
+    assert tag == agent_mod.install_image_tag("sha256:base", ["echo one"], {"A": "1"})
+    assert tag != agent_mod.install_image_tag("sha256:other", ["echo one"], {"A": "1"})
+    assert tag != agent_mod.install_image_tag("sha256:base", ["echo two"], {"A": "1"})
+    assert tag != agent_mod.install_image_tag("sha256:base", ["echo one"], {"A": "2"})
+    build = agent_mod.install_build_cmd(
+        tag, "/ctx/Dockerfile", "/ctx", {"B": "2", "A": "1"})
+    assert build == [
+        "docker", "build", "--label", "dispatch.deps=1", "--tag", tag,
+        "--file", "/ctx/Dockerfile", "--build-arg", "A", "--build-arg", "B", "/ctx",
+    ]
+
+
+def test_install_image_reuses_cached_image_and_validates_base():
+    install = ["apt-get update"]
+    tag = agent_mod.install_image_tag("sha256:base", install)
+    calls = []
+    lines = []
+
+    def command(cmd, timeout=None, env=None):
+        calls.append(cmd)
+        if cmd[:3] == ["docker", "image", "inspect"]:
+            if cmd[-1] == "base":
+                return command_result(0, stdout="sha256:base\n")
+            if cmd[-1] == tag:
+                return command_result(0, stdout="sha256:derived\n")
+        raise AssertionError(cmd)
+
+    agent = agent_mod.Agent(
+        "worker-c", "http://srv", "tok", command_runner=command,
+        runner=lambda *args, **kwargs: pytest.fail("cached install must not build"),
+        clock=lambda: 0)
+    lease_data = {"job": "bld-1", "image": "base", "install": install}
+    assert agent._ensure_install_image(
+        lease_data, install, lines.append, threading.Event(), 10) == tag
+    assert calls == [
+        ["docker", "image", "inspect", "--format={{.Id}}", "base"],
+        ["docker", "image", "inspect", "--format={{.Id}}", tag]]
+    assert lines == []
+    for bad_image in ("--bad", "bad image"):
+        with pytest.raises(ValueError, match="invalid image"):
+            agent._ensure_install_image(
+                {"job": "bld-1", "image": bad_image}, install, lines.append,
+                threading.Event(), 10)
+
+    def missing(cmd, timeout=None, env=None):
+        if cmd[-1] == "base":
+            return command_result(1, stdout="inspect boom")
+        raise AssertionError(cmd)
+
+    failing = agent_mod.Agent("worker-c", "http://srv", "tok", command_runner=missing,
+                              clock=lambda: 0)
+    with pytest.raises(RuntimeError, match="could not inspect base image base: inspect boom"):
+        failing._ensure_install_image(
+            {"job": "bld-1", "image": "base"}, install, lines.append,
+            threading.Event(), 10)
+
+    def blank(cmd, timeout=None, env=None):
+        return command_result(0, stdout="\n")
+
+    blank_agent = agent_mod.Agent("worker-c", "http://srv", "tok",
+                                  command_runner=blank, clock=lambda: 0)
+    with pytest.raises(RuntimeError, match="could not inspect base image base: image not found"):
+        blank_agent._ensure_install_image(
+            {"job": "bld-1", "image": "base"}, install, lines.append,
+            threading.Event(), 10)
+
+
+def test_install_image_builds_and_uses_derived_image(tmp_path):
+    install = ["apt-get update"]
+    tag = agent_mod.install_image_tag("sha256:base", install, {"A": "1"})
+    calls, killed, builds, job_cmds, posts, dockerfiles = [], [], [], [], [], []
+
+    def command(cmd, timeout=None, env=None):
+        calls.append(cmd)
+        if cmd[:3] == ["docker", "image", "inspect"]:
+            if cmd[-1] == "python:3.14-slim":
+                return command_result(0, stdout="sha256:base\n")
+            return command_result(1, stderr="No such image")
+        raise AssertionError(cmd)
+
+    def runner(cmd, on_line, timeout=None, env=None, cancel_event=None):
+        if cmd[:2] == ["docker", "build"]:
+            dockerfile_path = cmd[cmd.index("--file") + 1]
+            with open(dockerfile_path, encoding="utf-8") as handle:
+                dockerfiles.append((dockerfile_path, handle.read()))
+            builds.append((cmd, env, timeout))
+            on_line("installed jq\n")
+        else:
+            job_cmds.append(cmd)
+        return 0
+
+    agent = agent_mod.Agent(
+        "worker-c", "http://srv", "tok", cache_root=str(tmp_path / "cache"),
+        workspace_root=str(tmp_path / "ws"), command_runner=command, runner=runner,
+        killer=killed.append, clock=lambda: 0)
+    agent.post = lambda path, body, timeout=40: posts.append((path, body)) or {}
+    data = lease(str(tmp_path / "ws" / "bld-1"))
+    data.update(install=install, env={"A": "1"})
+    assert agent.execute(data) == 0
+    assert len(builds) == 1
+    build_cmd, build_env, build_timeout = builds[0]
+    context = build_cmd[-1]
+    assert build_env == {"A": "1"} and build_timeout == 600
+    assert build_cmd == agent_mod.install_build_cmd(
+        tag, os.path.join(context, "Dockerfile"), context, {"A": "1"})
+    assert dockerfiles == [(
+        os.path.join(context, "Dockerfile"),
+        agent_mod.install_dockerfile("python:3.14-slim", install, {"A": "1"}))]
+    assert not os.path.exists(context)
+    assert killed == ["dispatch-bld-1"]
+    assert len(job_cmds) == 1 and tag in job_cmds[0]
+    logs = "".join(body.get("chunk", "") for path, body in posts if path.endswith("/log"))
+    assert "agent: installing dependencies into %s\n" % tag in logs
+    assert "installed jq\n" in logs
+    assert not (tmp_path / "ws" / "bld-1").exists()
+
+
+def test_install_image_error_and_cancel_paths():
+    install = ["apt-get update"]
+
+    def command_factory():
+        def command(cmd, timeout=None, env=None):
+            if cmd[:3] == ["docker", "image", "inspect"]:
+                if cmd[-1] == "base":
+                    return command_result(0, stdout="sha256:base\n")
+                return command_result(1, stderr="missing")
+            raise AssertionError(cmd)
+        return command
+
+    lease_data = {"job": "bld-1", "image": "base", "install": install}
+
+    def make_agent(runner, *, command=None, clock=None):
+        return agent_mod.Agent(
+            "worker-c", "http://srv", "tok",
+            command_runner=command or command_factory(),
+            runner=runner, killer=lambda name: None,
+            clock=clock or (lambda: 0))
+
+    # Runner exception.
+    with pytest.raises(RuntimeError, match="boom"):
+        make_agent(lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))._ensure_install_image(
+            lease_data, install, lambda line: None, threading.Event(), 10)
+
+    # Timeout from the build runner.
+    with pytest.raises(TimeoutError, match="deadline exceeded"):
+        make_agent(lambda *a, **k: 124)._ensure_install_image(
+            lease_data, install, lambda line: None, threading.Event(), 10)
+
+    # Nonzero build exit without cancellation.
+    with pytest.raises(RuntimeError, match="dependency install failed with exit 2"):
+        make_agent(lambda *a, **k: 2)._ensure_install_image(
+            lease_data, install, lambda line: None, threading.Event(), 10)
+
+    # Nonzero build exit while the job was cancelled.
+    event = threading.Event()
+    with pytest.raises(agent_mod._JobCancelled, match="cancelled during dependency install"):
+        make_agent(lambda *a, **k: event.set() or 3)._ensure_install_image(
+            lease_data, install, lambda line: None, event, 10)
+
+    # Cancelled before the dependency build starts.
+    event = threading.Event()
+    event.set()
+    with pytest.raises(agent_mod._JobCancelled, match="cancelled before dependency install"):
+        make_agent(lambda *a, **k: 0)._ensure_install_image(
+            lease_data, install, lambda line: None, event, 10)
+
+    # Deadline expires between the cached-image check and the build.
+    ticks = iter([0, 0, 0, 0, 0, 0, 10, 10])
+    with pytest.raises(TimeoutError, match="deadline exceeded"):
+        make_agent(lambda *a, **k: 0, clock=lambda: next(ticks))._ensure_install_image(
+            lease_data, install, lambda line: None, threading.Event(), 10)
+
+    # Runner seams missing env / cancellation support.
+    with pytest.raises(ValueError, match="does not support env"):
+        make_agent(lambda cmd, on_line, timeout=None, cancel_event=None: 0)._ensure_install_image(
+            dict(lease_data, env={"A": "1"}), install, lambda line: None,
+            threading.Event(), 10)
+    with pytest.raises(ValueError, match="does not support cancellation"):
+        make_agent(lambda cmd, on_line, timeout=None: 0)._ensure_install_image(
+            lease_data, install, lambda line: None, threading.Event(), 10)

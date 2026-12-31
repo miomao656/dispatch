@@ -56,12 +56,12 @@ def test_version_241_and_followup_docs():
 
     from dispatch import __version__
 
-    assert __version__ == "2.4.1"
-    assert 'version = "2.4.1"' in (ROOT / "pyproject.toml").read_text()
+    assert __version__ == "2.5.0"
+    assert 'version = "2.5.0"' in (ROOT / "pyproject.toml").read_text()
     readme = (ROOT / "README.md").read_text()
     use_cases = (ROOT / "USE-CASES.md").read_text()
     changelog = (ROOT / "CHANGELOG.md").read_text()
-    assert "91 use cases" in readme and "## [2.4.1]" in changelog
+    assert "92 use cases" in readme and "## [2.5.0]" in changelog
     for needle in ("service_health_interval", "preflight", "ack_cancel", "--service",
                    "dispatch_jobs_with_services", "memory_mb", "generation"):
         assert needle in readme, needle
@@ -95,13 +95,13 @@ def test_android_sdk37_image_and_docs_consistency():
     skill = (ROOT / ".agents" / "skills" / "build-validation" / "SKILL.md").read_text()
     harness = (ROOT / "docs" / "harness-integration.md").read_text()
     assert "deploy/Dockerfile.android-sdk37" in readme
-    assert "dispatch-android-sdk:37" in readme and "91 use cases" in readme
+    assert "dispatch-android-sdk:37" in readme and "92 use cases" in readme
     assert "Dockerfile.android-sdk37" in deploy and "dispatch-android-sdk:37" in deploy
     assert "../README.md#hosts-ssh-and-native-workers" in deploy
-    assert "v2.4.1" in onboarding and '"version": "2.4.1"' in onboarding
+    assert "v2.5.0" in onboarding and '"version": "2.5.0"' in onboarding
     assert "dispatch doctor" in onboarding and "dispatch doctor" in readme
     assert "latest 2.x" in security
     assert "stable in 2.x" in contributing
-    assert "2.4.x" in versioning and "dispatch.follow" in versioning
+    assert "2.5.x" in versioning and "2.4.x" in versioning and "dispatch.follow" in versioning
     assert "dispatch-mcp --version" in skill and "dispatch doctor" in skill
     assert "dispatch-mcp --version" in harness and "ack_cancel" in harness

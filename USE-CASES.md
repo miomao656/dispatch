@@ -143,6 +143,12 @@ the `pyproject.toml` gate is 95%, and the current suite remains at 100%.
 | U90 | Dashboard JS behavior is exercised without runtime dependencies: filters/search, escaped malicious job data, log-request race guard, and host rendering | Node DOM harness `tests/dashboard_js_test.mjs`, pytest wrapper `tests/test_dashboard_js.py`, CI step | `test_dashboard_js_behavior` |
 | U91 | An optional Android API-37 worker image recipe is shipped and documented with build/load/verification steps and a Gradle plan example; onboarding/deploy/security/contributing docs stay consistent with the current release | `deploy/Dockerfile.android-sdk37`, README/ONBOARDING/deploy docs, repo-asset tests | `test_android_sdk37_image_and_docs_consistency` |
 
+## 7.1 dispatch 2.5.0 dependency install contracts
+
+| # | Use case | Served by | Covered by |
+|---|---|---|---|
+| U92 | A build plan can declare `install` commands that run once as root in a generated `docker build` and are cached on the worker as a derived image keyed by base image ID, commands and env; later jobs reuse it and run unprivileged in it. Install jobs require Docker (never native/local), are part of result-cache identity, and are exposed through JSON/TOML plans, CLI, MCP, public jobs/leases, retries, and docs | `profile.clean_install`/`resolve`, `runner.run_job`, `agent.install_dockerfile`/`install_build_cmd`/`install_image_tag`/`_ensure_install_image`, `Agent.execute`, `Store` `install` column and cache lookup, `scheduler`/`Manager` placement/lease/requeue, CLI/MCP schemas | `test_install_commands_are_validated_and_resolved`, `test_install_dockerfile_build_cmd_and_image_tag`, `test_install_image_reuses_cached_image_and_validates_base`, `test_install_image_builds_and_uses_derived_image`, `test_install_image_error_and_cancel_paths`, `test_install_lease_public_and_retry`, `test_manager_cache_key_includes_install`, `test_install_placement_requires_docker_and_rejects_local`, `test_reaper_install_job_waits_for_docker_and_increments_generation`, `test_install_jobs_require_docker_and_never_fall_back_local`, `test_run_cli_install_flag_forwarding_and_validation`, `test_local_install_fails_clearly`, `test_tools_list_exposes_the_tools`, `test_tools_call_routes_to_api` |
+
 ## 8. Explicitly out of scope
 
 | Not supported | Why / what to do instead |

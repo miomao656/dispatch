@@ -86,11 +86,14 @@ def test_run_job_includes_only_nonempty_env_and_services():
 
     services = [{"name": "db", "image": "postgres:18", "ready": "pg_isready"}]
     runner.run_job(http, "/tmp/r", ["x"], "img", tree=lambda repo: "t",
-                   env={"A": "1"}, services=services)
+                   env={"A": "1"}, services=services,
+                   install=["apt-get update"])
     assert calls[0]["env"] == {"A": "1"} and calls[0]["services"] == services
+    assert calls[0]["install"] == ["apt-get update"]
     runner.run_job(http, "/tmp/r", ["x"], "img", tree=lambda repo: "t",
-                   env={}, services=[])
+                   env={}, services=[], install=[])
     assert "env" not in calls[1] and "services" not in calls[1]
+    assert "install" not in calls[1]
 
 
 def test_local_shell_merges_env(monkeypatch, tmp_path):
@@ -120,6 +123,23 @@ def test_local_services_fail_clearly():
     assert status == 202 and job["exit_code"] == 125
     result = next(body for method, path, body in calls if path.endswith("/local-result"))
     assert result["exit"] == 125 and "services require the docker backend" in result["logs"]
+
+
+def test_local_install_fails_clearly():
+    calls = []
+
+    def http(method, path, body=None):
+        calls.append((method, path, body))
+        if path == "/v1/jobs/bld-1":
+            return 200, {"id": "bld-1", "state": "failed", "exit_code": 125}
+        return 202, {"id": "bld-1", "state": "local"}
+
+    job, status = runner.run_job(
+        http, "/tmp/r", ["x"], "img", tree=lambda repo: "t",
+        install=["apt-get update"])
+    assert status == 202 and job["exit_code"] == 125
+    result = next(body for method, path, body in calls if path.endswith("/local-result"))
+    assert result["exit"] == 125 and "install requires the docker backend" in result["logs"]
 
 
 def test_local_job_forwards_env(monkeypatch):

@@ -28,7 +28,8 @@ SERVER_INFO_META = "io.modelcontextprotocol/serverInfo"
 INSTRUCTIONS = (
     "Use dispatch for Linux-capable builds/tests instead of local cargo/pytest/verify commands. "
     "Start with validate(repo_path): it reads .dispatch/build.json (schema 2) or .dispatch.toml "
-    "(image, cmd, setup, workdir, cache, where, timeout_s) or auto-detects Cargo/Python/Node/Gradle "
+    "(image, cmd, setup, install, workdir, cache, where, timeout_s) or auto-detects "
+    "Cargo/Python/Node/Gradle "
     "adapters. validate defaults to where=remote and wait=false; "
     "validate and submit return after submit/sync by default (wait=false). Poll status(job_id) or "
     "jobs(limit=..., repo=..., state=..., host=...) for compact summaries, and read logs(job_id, tail=...) "
@@ -62,7 +63,8 @@ TOOLS = [
           "sync/local work in a detached helper process while returning a job id to poll; with wait=true, "
           "where=auto is treated as remote (explicit where=local runs in the detached helper). "
           "Supports `artifacts` globs (JUnit "
-          "summary), `idempotency_key`, `cpus` and `memory_mb`.",
+          "summary), `idempotency_key`, `cpus`, `memory_mb`, and `install` (root dependency-install "
+          "shell commands baked once into a cached worker image).",
           {"repo_path": {"type": "string"},
            "cmd": {"type": "array", "items": {"type": "string"}},
            "image": {"type": "string", "description": "Worker image; omit or 'auto' to detect."},
@@ -75,6 +77,7 @@ TOOLS = [
            "memory_mb": {"type": "integer"},
            "env": {"type": "object", "additionalProperties": {"type": "string"}},
            "services": {"type": "array", "items": {"type": "object"}},
+           "install": {"type": "array", "items": {"type": "string"}},
            "timeout_s": {"type": "integer"},
            "host": {"type": "string"},
            "wait": {"type": "boolean", "description": "Wait for completion; default false."},
@@ -88,7 +91,7 @@ TOOLS = [
           "Blocking waits use a 25-second budget and continue sync/local work in a detached helper process; "
           "wait=true with where=auto is placed remotely instead of falling back locally. "
           "Overrides cmd/image/where/host/"
-          "timeout_s/caches/cpus/memory_mb/artifacts.",
+          "timeout_s/caches/cpus/memory_mb/artifacts/install.",
           {"repo_path": {"type": "string"},
            "cmd": {"type": "array", "items": {"type": "string"}},
            "image": {"type": "string", "description": "Worker image; omit or 'auto' to detect."},
@@ -100,6 +103,7 @@ TOOLS = [
            "memory_mb": {"type": "integer"},
            "env": {"type": "object", "additionalProperties": {"type": "string"}},
            "services": {"type": "array", "items": {"type": "object"}},
+           "install": {"type": "array", "items": {"type": "string"}},
            "timeout_s": {"type": "integer"},
            "host": {"type": "string"},
            "idempotency_key": {"type": "string"},
@@ -109,7 +113,8 @@ TOOLS = [
           ["repo_path"]),
     _tool("explain",
           "Show the resolved build plan for a repo without submitting a job: source, adapter, image, "
-          "cmd (with setup/workdir folded in), cache, artifacts, needs, timeout and test_summary. "
+          "cmd (with setup/workdir folded in), install, cache, artifacts, needs, timeout and "
+          "test_summary. "
           "Uses validate defaults (remote/timeout 1800/linux).",
           {"repo_path": {"type": "string"},
            "cmd": {"type": "array", "items": {"type": "string"}},
@@ -122,6 +127,7 @@ TOOLS = [
            "needs": {"type": "array", "items": {"type": "string"}},
            "env": {"type": "object", "additionalProperties": {"type": "string"}},
            "services": {"type": "array", "items": {"type": "object"}},
+           "install": {"type": "array", "items": {"type": "string"}},
            "cpus": {"type": "number"},
            "memory_mb": {"type": "integer"}},
           ["repo_path"]),
@@ -352,6 +358,7 @@ def call_tool(name, arguments, http):
             memory_mb=args.get("memory_mb"),
             env=args.get("env"),
             services=args.get("services"),
+            install=args.get("install"),
             default_where="remote" if validate else "auto",
             default_timeout=1800 if validate else 600,
             default_needs=["linux"] if validate else (),
@@ -373,6 +380,7 @@ def call_tool(name, arguments, http):
             "memory_mb": resolved["memory_mb"],
             "env": resolved.get("env", {}),
             "services": resolved.get("services", []),
+            "install": resolved.get("install", []),
             "timeout": int(resolved["timeout"]),
             "host": resolved["host"],
             "blocking": wait,

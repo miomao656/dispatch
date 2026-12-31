@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   needs TEXT NOT NULL,
   env TEXT NOT NULL DEFAULT '{}',
   services TEXT NOT NULL DEFAULT '[]',
+  install TEXT NOT NULL DEFAULT '[]',
   services_state TEXT NOT NULL DEFAULT '[]',
   requested TEXT NOT NULL,
   requested_host TEXT NOT NULL DEFAULT '',
@@ -141,6 +142,7 @@ class Store:
                 ("memory_mb", "INTEGER"),
                 ("env", "TEXT NOT NULL DEFAULT '{}'"),
                 ("services", "TEXT NOT NULL DEFAULT '[]'"),
+                ("install", "TEXT NOT NULL DEFAULT '[]'"),
                 ("services_state", "TEXT NOT NULL DEFAULT '[]'"),
                 ("generation", "INTEGER NOT NULL DEFAULT 1"),
                 ("synced_at", "REAL"),
@@ -242,7 +244,7 @@ class Store:
         job = dict(job)
         defaults = {"needs": "[]", "requested": "auto", "requested_host": "", "repo_path": "",
                     "tree_id": "", "caches": "[]", "artifact_patterns": "[]",
-                    "env": "{}", "services": "[]",
+                    "env": "{}", "services": "[]", "install": "[]",
                     "services_state": "[]", "generation": 1,
                     "artifacts": "[]", "test_summary": None, "idempotency_key": "",
                     "cpus": None, "memory_mb": None,
@@ -255,7 +257,7 @@ class Store:
                     "error": None}
         for key, value in defaults.items():
             job.setdefault(key, value)
-        cols = ("id", "repo", "repo_path", "cmd", "image", "needs", "env", "services",
+        cols = ("id", "repo", "repo_path", "cmd", "image", "needs", "env", "services", "install",
                 "services_state", "generation",
                 "requested", "requested_host",
                 "tree_id", "caches", "artifact_patterns", "artifacts", "test_summary",
@@ -303,14 +305,14 @@ class Store:
 
     def find_cache(self, tree_id, cmd_json, image, needs_json, now, ttl, repo,
                    env_json="{}", services_json="[]", caches_json="[]", cpus=None,
-                   memory_mb=None):
+                   memory_mb=None, install_json="[]"):
         rows = self._read(
             "SELECT * FROM jobs WHERE repo=? AND tree_id=? AND cmd=? AND image=? "
-            "AND needs=? AND env=? AND services=? AND caches=? "
+            "AND needs=? AND env=? AND services=? AND install=? AND caches=? "
             "AND cpus IS ? AND memory_mb IS ? "
             "AND exit_code=0 AND state='done' AND updated >= ? ORDER BY updated DESC LIMIT 1",
             (repo, tree_id, cmd_json, image, needs_json, env_json, services_json,
-             caches_json, cpus, memory_mb, now - ttl))
+             install_json, caches_json, cpus, memory_mb, now - ttl))
         return rows[0] if rows else None
 
     def claim_ready(self, job_id, host, now, ttl):

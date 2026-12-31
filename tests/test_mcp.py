@@ -41,6 +41,7 @@ def test_tools_list_exposes_the_tools():
     assert "wait" in submit["inputSchema"]["properties"]
     assert "env" in submit["inputSchema"]["properties"]
     assert "services" in submit["inputSchema"]["properties"]
+    assert "install" in submit["inputSchema"]["properties"]
     assert "repo" not in submit["inputSchema"]["properties"]
     validate = next(t for t in listed["result"]["tools"] if t["name"] == "validate")
     assert "idempotency_key" in validate["inputSchema"]["properties"]
@@ -57,11 +58,13 @@ def test_tools_call_routes_to_api():
                              "artifacts": ["junit.xml"], "idempotency_key": "k",
                              "cpus": 1.5, "memory_mb": 256, "env": {"A": "one"},
                              "services": [{"name": "db", "image": "postgres:18",
-                                           "ready": "pg_isready"}]}, http)
+                                           "ready": "pg_isready"}],
+                             "install": ["apt-get update"]}, http)
     spec = record[-1][2]
     assert spec["artifacts"] == ["junit.xml"] and spec["idempotency_key"] == "k"
     assert spec["cpus"] == 1.5 and spec["memory_mb"] == 256
     assert spec["env"] == {"A": "one"} and spec["services"][0]["name"] == "db"
+    assert spec["install"] == ["apt-get update"]
     mcp.call_tool("status", {"job_id": "bld-1"}, http)
     assert record[-1][:2] == ("GET", "/v1/jobs/bld-1")
     mcp.call_tool("cancel", {"job_id": "bld-1"}, http)

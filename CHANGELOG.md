@@ -4,6 +4,25 @@ All notable user-visible changes are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and releases use
 [Semantic Versioning](https://semver.org/).
 
+## [2.5.0] — 2026-12-31
+
+### Added
+
+- Build-plan `install` (JSON schema 2 and flat `.dispatch.toml`, CLI `--install`, MCP `submit` / `validate` /
+  `explain`): shell commands run once as root during a generated `docker build` derived from `image`; the
+  result is cached on the worker as `dispatch-deps:<hash>` (keyed by the base image ID, commands, and plan
+  env) and the job then runs as the normal unprivileged uid in that derived image. Missing system/SDK
+  dependencies can be declared in the plan (for example `sdkmanager --install 'platforms;android-37.1'` or
+  `apt-get install -y …`) instead of failing on a root-owned read-only toolchain directory or requiring a
+  hand-rebuilt image. `install` jobs require a Docker worker (auto placement queues; `where=local` is
+  rejected), are part of the result-cache identity, and are rejected by native/local execution. `setup`
+  remains per-job non-root shell steps.
+
+### Changed
+
+- Documentation, version and use-case contract updated for 2.5.0 (92 use cases); Android API-37 guidance
+  documents using `install` for extra SDK packages such as `platforms;android-37.1`.
+
 ## [2.4.1] — 2026-12-27
 
 ### Added

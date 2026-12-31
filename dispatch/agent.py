@@ -15,12 +15,14 @@ Cleanup contract (best practice for build runners):
   hold a cache mount), and dangling (untagged) images are pruned at most once
   per `image_prune_interval` (tagged pre-pull images are never removed).
 """
+import hashlib
 import inspect
 import json
 import os
 import signal
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -28,7 +30,7 @@ import urllib.request
 
 from .artifacts import MAX_ARTIFACT_BYTES, collect_artifacts
 from .runner import shell_command
-from .profile import clean_env, clean_services
+from .profile import clean_env, clean_install, clean_services
 
 
 class _JobCancelled(Exception):
@@ -286,6 +288,43 @@ def docker_cmd(lease, uid, cache_root, network=None):
     cmd += ["-v", "%s:/w" % workspace, "-w", "/w", image, "sh", "-c",
             shell_command(lease["cmd"])]
     return cmd
+
+
+INSTALL_IMAGE_PREFIX = "dispatch-deps:"
+
+
+def install_dockerfile(image, install, env=None):
+    """Render the Dockerfile that bakes root install commands into a derived image."""
+    if (not isinstance(image, str) or not image or image.startswith("-")
+            or any(char.isspace() for char in image)):
+        raise ValueError("invalid image")
+    commands = clean_install(install)
+    environment = clean_env(env or {})
+    lines = ["FROM " + image, "USER root"]
+    for key in sorted(environment):
+        lines.append("ARG " + key)
+    script = "set -e; " + "\n".join(commands)
+    lines.append("RUN " + json.dumps(["sh", "-c", script]))
+    return "\n".join(lines) + "\n"
+
+
+def install_build_cmd(tag, dockerfile, context, env=None):
+    """Build the legacy-compatible `docker build` command with env-backed build args."""
+    environment = clean_env(env or {})
+    cmd = ["docker", "build", "--label", "dispatch.deps=1", "--tag", tag,
+           "--file", dockerfile]
+    for key in sorted(environment):
+        cmd += ["--build-arg", key]
+    cmd.append(context)
+    return cmd
+
+
+def install_image_tag(image_id, install, env=None):
+    """Content tag for a base image id, root install commands, and their environment."""
+    payload = json.dumps({"image": image_id, "install": list(install),
+                          "env": clean_env(env or {})},
+                         sort_keys=True, separators=(",", ":"))
+    return INSTALL_IMAGE_PREFIX + hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
 def service_cmd(lease, service, network):
@@ -763,9 +802,9 @@ class Agent:
         if deadline is not None and self.clock() >= deadline:
             raise TimeoutError("job execution deadline exceeded")
 
-    def _setup_command(self, cmd, deadline, env=None):
+    def _setup_command(self, cmd, deadline, env=None, limit=30):
         self._check_execute_deadline(deadline)
-        timeout = 30 if deadline is None else max(0.1, min(30, deadline - self.clock()))
+        timeout = limit if deadline is None else max(0.1, min(limit, deadline - self.clock()))
         try:
             result = self._command(cmd, timeout=timeout, env=env)
         except Exception:
@@ -773,6 +812,56 @@ class Agent:
             raise
         self._check_execute_deadline(deadline)
         return result
+
+    def _ensure_install_image(self, lease, install, on_line, event, deadline):
+        """Return a cached worker image with the plan's root install commands baked in."""
+        image = lease.get("image")
+        if (not isinstance(image, str) or not image or image.startswith("-")
+                or any(char.isspace() for char in image)):
+            raise ValueError("invalid image")
+        inspected = self._setup_command(
+            ["docker", "image", "inspect", "--format={{.Id}}", image], deadline)
+        base_id = (getattr(inspected, "stdout", "") or "").strip()
+        if getattr(inspected, "returncode", 0) != 0 or not base_id:
+            detail = (getattr(inspected, "stderr", "")
+                      or getattr(inspected, "stdout", "") or "").strip() or "image not found"
+            raise RuntimeError(
+                "could not inspect base image %s: %s" % (image, detail[:500]))
+        env = clean_env(lease["env"] if "env" in lease else {})
+        tag = install_image_tag(base_id, install, env)
+        cached = self._setup_command(
+            ["docker", "image", "inspect", "--format={{.Id}}", tag], deadline)
+        if getattr(cached, "returncode", 0) == 0 and (getattr(cached, "stdout", "") or "").strip():
+            return tag
+        runner_kwargs = {}
+        if env:
+            self._check_runner_env()
+            runner_kwargs["env"] = env
+        self._check_runner_cancellation()
+        if _supports_keyword(self.runner, "cancel_event"):
+            runner_kwargs["cancel_event"] = event
+        if self._cancelled(event):
+            raise _JobCancelled("job cancelled before dependency install")
+        remaining = deadline - self.clock()
+        if remaining <= 0:
+            raise TimeoutError("job execution deadline exceeded")
+        context = tempfile.mkdtemp(prefix="dispatch-deps-")
+        try:
+            dockerfile = os.path.join(context, "Dockerfile")
+            with open(dockerfile, "w", encoding="utf-8") as handle:
+                handle.write(install_dockerfile(image, install, env))
+            build_cmd = install_build_cmd(tag, dockerfile, context, env)
+            on_line("agent: installing dependencies into %s\n" % tag)
+            code = self.runner(build_cmd, on_line, remaining, **runner_kwargs)
+            if code == 124:
+                raise TimeoutError("job execution deadline exceeded")
+            if code != 0:
+                if self._cancelled(event):
+                    raise _JobCancelled("job cancelled during dependency install")
+                raise RuntimeError("dependency install failed with exit %s" % code)
+        finally:
+            shutil.rmtree(context, ignore_errors=True)
+        return tag
 
     def _service_probe(self, service, container):
         if isinstance(service["ready"], list):
@@ -1059,10 +1148,15 @@ class Agent:
             try:
                 env = clean_env(lease["env"] if "env" in lease else {})
                 services = clean_services(lease["services"] if "services" in lease else [])
+                install = clean_install(lease["install"] if "install" in lease else [])
                 if self._cancelled(event):
                     raise _JobCancelled("job cancelled before container start")
                 if int(lease.get("generation") or 1) > 1:
                     self._preflight_cleanup(job_id)
+                if install:
+                    image = self._ensure_install_image(
+                        lease, install, on_line, event, deadline)
+                    lease = dict(lease, image=image)
                 if services:
                     network = "dispatch-%s-net" % job_id
                     service_states = [
@@ -1200,8 +1294,11 @@ class Agent:
                     raise _JobCancelled("job cancelled before native start")
                 env = clean_env(lease["env"] if "env" in lease else {})
                 services = clean_services(lease["services"] if "services" in lease else [])
+                install = clean_install(lease["install"] if "install" in lease else [])
                 if services:
                     raise ValueError("services require the docker backend")
+                if install:
+                    raise ValueError("install requires the docker backend")
                 cmd = native_cmd(lease, self.cache_root)
                 if self._cancelled(event):
                     raise _JobCancelled("job cancelled before native start")

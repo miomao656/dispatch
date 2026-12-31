@@ -24,6 +24,11 @@ commands/overrides.
   (Xcode, Rust, ffmpeg) must be installed on the Mac itself. Intel macOS cannot run arm64-only prebuilt
   dependencies (e.g. `ort-sys`); use Apple Silicon for those.
 - If an image lacks a system library, report the image gap; don't switch to local Linux builds.
+- If a build needs extra OS/SDK packages (for example Android `platforms;android-37.1` via `sdkmanager`,
+  or `apt-get install`), add the root command to the plan's `install` list (or `submit(..., install=[...])`)
+  instead of editing the image: a Docker worker runs it once as root, caches the derived
+  `dispatch-deps:<hash>` image, and later jobs reuse it. `setup` stays unprivileged and cannot write
+  root-owned SDK directories. `install` jobs require a Docker worker.
 - For interactive checks under ~5 s, running locally is still fine.
 
 Image examples: Rust/Linux `engine-ci:1.100.1`; Python `python:3.14-slim`; Node `node:24-bookworm`;
@@ -33,7 +38,7 @@ Android `ghcr.io/cirruslabs/android-sdk:36`, or optional API-37 image `dispatch-
 ## How
 
 1. `validate` with `repo_path` (absolute local path). It uses `.dispatch/build.json` schema 2 or
-   `.dispatch.toml` (including `adapter`, `setup`, `workdir`, `test_summary`) and adapters/auto-detection for
+   `.dispatch.toml` (including `adapter`, `setup`, `install`, `workdir`, `test_summary`) and adapters/auto-detection for
    `cmd`, `image`, cache and defaults; explicit `cmd`/`image`/`where`/`host`/`timeout_s` override. Defaults:
    `where=remote`, `wait=false`, `timeout=1800`, `needs=["linux"]`. For a custom build use
    `submit(repo_path, cmd, image, ...)`; `image` may be omitted/`auto`, and `images` lists known defaults.

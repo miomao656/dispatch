@@ -235,7 +235,7 @@ def run_job(http, repo, cmd, image, needs=(), where="auto", caches=(), timeout=6
             host=None, sync=None, wait=None, local_runner=None, tree=None,
             clock=time.time, sleep=time.sleep, artifacts=(), idempotency_key=None,
             cpus=None, memory_mb=None, blocking=True, wait_seconds=None, env=None,
-            services=None, on_submitted=None):
+            services=None, install=None, on_submitted=None):
     """Submit, sync if needed, wait, and return (job, http_status)."""
     spec = {
         "repo": os.path.basename(repo.rstrip("/")),
@@ -262,6 +262,8 @@ def run_job(http, repo, cmd, image, needs=(), where="auto", caches=(), timeout=6
         spec["env"] = dict(env)
     if services:
         spec["services"] = list(services)
+    if install:
+        spec["install"] = list(install)
     status, job = http("POST", "/v1/jobs", spec)
     if status == 202 and on_submitted is not None and isinstance(job, dict):
         on_submitted(dict(job))
@@ -296,6 +298,13 @@ def run_job(http, repo, cmd, image, needs=(), where="auto", caches=(), timeout=6
             if services:
                 result = {"exit": 125, "duration": round(clock() - started, 2),
                           "logs": "agent error: services require the docker backend\n"}
+                _post_local_result(http, job, result)
+                final = http("GET", "/v1/jobs/" + job["id"])[1]
+                final["_placement"] = "local"
+                return final, status
+            if install:
+                result = {"exit": 125, "duration": round(clock() - started, 2),
+                          "logs": "agent error: install requires the docker backend\n"}
                 _post_local_result(http, job, result)
                 final = http("GET", "/v1/jobs/" + job["id"])[1]
                 final["_placement"] = "local"

@@ -10,3 +10,7 @@ htmlcov
 tests
 docs
 .agents
+cache
+ws
+agent.env
+*.bak*

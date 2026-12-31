@@ -42,7 +42,7 @@ You need the hub URL and a client token. With the bootstrap wrappers, configurat
 `~/.config/dispatch/client.env`:
 
 ```bash
-./bootstrap.sh client                 # or: uv tool install "git+https://github.com/miomao656/dispatch@v2.4.1"
+./bootstrap.sh client                 # or: uv tool install "git+https://github.com/miomao656/dispatch@v2.5.0"
 dispatch doctor                       # local + hub versions match, no stale MCP bridges
 dispatch hosts                        # live workers say "ready"; stopped ones are "stale"
 dispatch run --repo ~/projects/my-app --image python:3.14-slim -- 'python3 -m pytest -q'
@@ -191,6 +191,7 @@ Put a `.dispatch/build.json` at the repository root (schema 2, JSON). Fields:
 |---|---|
 | `adapter` | `cargo`, `pytest`, `node`, or `gradle` defaults; `cmd` overrides the default command. |
 | `cmd` · `workdir` · `setup` | Command argv; relative working directory; shell setup steps before `cmd`. |
+| `install` | Root shell commands run once to bake dependencies into a cached worker image (see below). |
 | `image` · `needs` · `where` · `host` | Container image, worker labels, placement, and optional worker pin. |
 | `cache` | Persistent worker caches as `PATH=KEY` entries. |
 | `env` · `services` | Job environment and Docker sidecar definitions (see below). |
@@ -219,10 +220,21 @@ image = "engine-ci:1.100.1"
 cmd = ["cargo", "test", "--workspace"]
 cache = ["target=rust-target"]   # converted to [{path: "target", key: "rust-target"}]
 setup = ["echo preparing"]
+install = ["apt-get update && apt-get install -y jq"]
 workdir = "crates/app"
 where = "remote"
 timeout_s = 1800
 ```
+
+`install` is a list of shell commands (at most 32, each up to 8192 characters) run once **as root** during a
+generated `docker build` derived from `image`; the result is cached on the worker as an image tagged
+`dispatch-deps:<hash>` (keyed by the base image ID, the commands, and any plan `env` passed as build args).
+The job then runs as the normal unprivileged uid in that derived image, and later jobs reuse the cached
+image. Install commands run through `sh -c 'set -e; …'`; the temporary build context contains only the
+generated Dockerfile (no workspace, cache or secret mounts). Use them for missing system or SDK dependencies
+(`apt-get`, `sdkmanager`, …). `install` jobs require a Docker worker: auto placement queues until one is
+available, `where=local` is rejected, and native/local execution refuses them. `setup` remains per-job
+non-root shell steps run before `cmd`.
 
 `env` maps variable names to string values for the job container; `services` declares Docker sidecars with a
 unique DNS-safe `name`, a safe `image`, optional string `env`, and a required `ready` probe (non-empty shell
@@ -249,11 +261,13 @@ The CLI accepts the same declarations directly:
 dispatch run --repo ~/projects/my-app --image python:3.14 \
   --env TEST_DATABASE_URL=postgresql://postgres:5432/app \
   --service '{"name":"db","image":"postgres:18","ready":"pg_isready"}' \
+  --install 'apt-get update && apt-get install -y jq' \
   -- 'python3 -m pytest -q'
 ```
 
 Plans allow at most 8 services, 64 env entries per mapping, 8192-character env values, and
-4096-character readiness probes (string or joined argv); NUL is rejected. `explain` redacts env values.
+4096-character readiness probes (string or joined argv), and 32 install commands of up to 8192 characters
+each; NUL is rejected. `explain` redacts env values.
 **Plan env is not a secret store:** values are stored plaintext in hub SQLite and sent to the worker lease —
 do not put secrets in build plans.
 
@@ -293,6 +307,9 @@ Then reference it in a build plan (example for an Android repo with the wrapper 
   "adapter": "gradle",
   "image": "dispatch-android-sdk:37",
   "workdir": "androidApp",
+  "install": [
+    "/opt/android-sdk-linux/cmdline-tools/latest/bin/sdkmanager --sdk_root=/opt/android-sdk-linux --install 'platforms;android-37.1'"
+  ],
   "env": {
     "ANDROID_HOME": "/opt/android-sdk-linux",
     "ANDROID_SDK_ROOT": "/opt/android-sdk-linux",
@@ -306,7 +323,10 @@ Then reference it in a build plan (example for an Android repo with the wrapper 
 }
 ```
 
-No SDK setup step or SDK cache copy is needed with the baked image; only the Gradle cache is mounted. Keep
+The baked image ships `platforms;android-37.0`; when the project needs another installed SDK component (for
+example `compileSdk 37.1`, or `build-tools;37.0.0`), add it to `install`. The agent runs `sdkmanager` once as
+root in a generated Docker build, caches the resulting `dispatch-deps:<hash>` image on that worker, and later jobs start from it without
+writing to the read-only image. No per-job SDK cache copy is needed; only the Gradle cache is mounted. Keep
 `--cache-max-mb` large enough for all caches on a host (for example `--cache-max-mb 12288` when Cargo and
 Gradle caches share a worker). See [deploy/README.md](deploy/README.md) for the image recipe and deployment
 details.
@@ -315,9 +335,9 @@ details.
 
 Two different caches matter:
 
-- **Result cache (hub):** an identical tree + command + image + needs + env + services + caches + CPU/memory
-  budget replays the prior successful log instantly. Artifact requests bypass the result cache, and failed
-  jobs are never cached.
+- **Result cache (hub):** an identical tree + command + image + needs + env + services + install + caches +
+  CPU/memory budget replays the prior successful log instantly. Artifact requests bypass the result cache,
+  and failed jobs are never cached.
 - **Persistent worker caches (`cache_root`):** `cache` entries (`PATH=KEY`) are mounted into the job workspace
   (Docker) or symlinked there (native). Gradle has one by default; Cargo examples use `target=rust-target`.
   Caches are per worker, not shared across hosts, and are LRU-pruned to `--cache-max-mb` (default 4096 MB)
@@ -385,7 +405,7 @@ fails it.
   non-zero on mismatch or stale bridges.
 - After upgrading client-side code, start a fresh harness session/reload the MCP bridge so long-lived sessions
   pick up the new bridge code. The hub upgrade itself is a service restart; state lives in SQLite.
-- `GET /healthz` is unauthenticated and returns `{"ok": true, "version": "2.4.1"}`; all `/v1/*` endpoints need
+- `GET /healthz` is unauthenticated and returns `{"ok": true, "version": "2.5.0"}`; all `/v1/*` endpoints need
   the bearer token.
 
 ### Artifacts, timings and limits
@@ -461,7 +481,9 @@ The agent cleans up after every build; no cron or manual sweep is needed for nor
 - **Dangling untagged images** are pruned at most once per hour while idle (`image_prune_interval`, 3600 s).
   Tagged pre-pull images are never removed automatically; prune obsolete tags by hand. Keep the pre-pull list
   (`engine-ci:1.100.1`, `python:3.14-slim`, `node:24-bookworm`, `ghcr.io/cirruslabs/android-sdk:36`,
-  optional `dispatch-android-sdk:37`) and the current `dispatch-agent:<version>`.
+  optional `dispatch-android-sdk:37`) and the current `dispatch-agent:<version>`. Cached dependency images
+  (`dispatch-deps:<hash>`, label `dispatch.deps=1`) are also tagged and never auto-pruned; list them with
+  `docker images --filter label=dispatch.deps=1` and remove unused tags with `docker rmi`.
 
 ### Cancellation and worker loss
 
@@ -497,6 +519,7 @@ serialized so concurrent log chunks, service states, finishes and uploads are no
 | Job stays `pending_sync` | The client cannot reach the worker over SSH, or the client that synced the job exited; re-run the job and check SSH reachability. |
 | MCP tools missing or stale | Start a fresh harness session; run `dispatch doctor` and `dispatch-mcp --version`; restart the app/bridge if a bridge predates the installed source. |
 | `dispatch-android-sdk:37` not found | Build it with `deploy/Dockerfile.android-sdk37` and load it on every worker (or drop `image` to use the built-in `:36` image with a custom SDK setup). |
+| Missing SDK/system dependency inside a job | Do not make the image writable; add an `install` command to the build plan (for example `sdkmanager --install 'platforms;android-37.1'`). The first job builds and caches `dispatch-deps:<hash>` on that worker. |
 | `Permission denied` inside a job | The synced tree is owned by another uid; re-sync with the current CLI version. |
 | Cannot cancel a `local` job in the dashboard | Local jobs run on the requesting device; stop the command there or submit with `--where remote`. |
 
@@ -512,7 +535,7 @@ serialized so concurrent log chunks, service states, finishes and uploads are no
 | [docs/versioning.md](docs/versioning.md) | Stable interfaces, SemVer policy and release history notes. |
 | [deploy/README.md](deploy/README.md) | Hub, Docker/systemd/native workers, optional Android API-37 image. |
 | [docs/macos-native-worker.md](docs/macos-native-worker.md) | Native macOS worker verification notes and limits. |
-| [USE-CASES.md](USE-CASES.md) | Supported contract: 91 use cases → the tests proving each. |
+| [USE-CASES.md](USE-CASES.md) | Supported contract: 92 use cases → the tests proving each. |
 | [CHANGELOG.md](CHANGELOG.md) | User-visible release history. |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Development, tests, docs and release workflow. |
 | [SECURITY.md](SECURITY.md) | Vulnerability reporting, deployment security and trust boundaries. |

@@ -145,6 +145,7 @@ def cmd_run(args, client, run_job_fn=None, local_runner=None):
     caches = [dict(zip(("path", "key"), c.split("=", 1))) for c in args.cache]
     env = _cli_env(getattr(args, "env", []))
     services = _cli_services(getattr(args, "service", []))
+    install = profile.clean_install(getattr(args, "install", []))
     fn = run_job_fn or _runner_call
     spec = fn(
         client,
@@ -162,6 +163,7 @@ def cmd_run(args, client, run_job_fn=None, local_runner=None):
         memory_mb=args.memory_mb,
         env=env,
         services=services,
+        install=install,
         sync=sync_tree,
         wait=_wait,
         local_runner=local_runner,
@@ -205,7 +207,8 @@ def cmd_validate(args, client, run_job_fn=None):
         timeout=plan["timeout"], host=plan["host"], artifacts=plan["artifacts"],
         cpus=plan["cpus"], memory_mb=plan["memory_mb"], sync=sync_tree,
         wait=_wait, tree=tree_id, blocking=args.wait,
-        env=plan.get("env", {}), services=plan.get("services", []))
+        env=plan.get("env", {}), services=plan.get("services", []),
+        install=plan.get("install", []))
     if status != 202:
         print(json.dumps(job), file=sys.stderr)
         return 2
@@ -241,6 +244,9 @@ def main(argv=None, client=None):
                      help="job environment variable; repeatable")
     run.add_argument("--service", action="append", default=[], metavar="JSON",
                      help="Docker sidecar as a JSON object; repeatable")
+    run.add_argument("--install", action="append", default=[], metavar="CMD",
+                     help="root dependency-install shell command baked into a "
+                          "cached worker image; repeatable")
     run.add_argument("cmd", nargs=argparse.REMAINDER)
 
     for name in ("status", "logs", "cancel", "retry", "ack-cancel", "drain", "undrain",

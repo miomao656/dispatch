@@ -115,7 +115,7 @@ sequenceDiagram
   `feature/workshifts/coverage` are kept. The tar fallback uses the same explicit member filter, and
   `tree_id` hashes staged changes plus untracked (including ignored) files that sync will copy.
 - **Two caches.** The hub's result cache keys a full job identity (tree, command, image, needs, env, services,
-  caches, CPU/memory) and replays successful logs immediately. Worker caches are directories under
+  install, caches, CPU/memory) and replays successful logs immediately. Worker caches are directories under
   `cache_root` mounted into the job (Docker) or symlinked into it (native); Gradle projects get a `.gradle-user`
   cache by default, and Cargo examples use `target=rust-target`. Caches are per worker and LRU-pruned only
   while idle.

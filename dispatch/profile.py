@@ -45,7 +45,7 @@ ADAPTERS = {
     },
 }
 
-_PROFILE_KEYS = {"schema", "adapter", "image", "cmd", "cache", "setup", "workdir",
+_PROFILE_KEYS = {"schema", "adapter", "image", "cmd", "cache", "setup", "install", "workdir",
                  "where", "timeout_s", "cpus", "memory_mb", "artifacts", "needs",
                  "host", "test_summary", "env", "services"}
 
@@ -74,6 +74,26 @@ def clean_env(value):
         if len(item) > 8192:
             raise ProfileError("dispatch profile: env %s exceeds 8192 characters" % key)
         cleaned[key] = item
+    return cleaned
+
+
+def clean_install(value):
+    """Validate root dependency-install commands baked into a cached worker image."""
+    if not isinstance(value, list) or len(value) > 32:
+        raise ProfileError(
+            "dispatch profile: install must be an array of at most 32 commands")
+    cleaned = []
+    for item in value:
+        if not isinstance(item, str) or not item.strip():
+            raise ProfileError(
+                "dispatch profile: install commands must be non-empty strings")
+        if "\x00" in item:
+            raise ProfileError(
+                "dispatch profile: install commands must not contain NUL")
+        if len(item) > 8192:
+            raise ProfileError(
+                "dispatch profile: install command exceeds 8192 characters")
+        cleaned.append(item)
     return cleaned
 
 
@@ -196,6 +216,8 @@ def _check(key, value):
             raise ProfileError("dispatch profile: %s must be a non-empty string" % key)
     elif key == "env":
         return clean_env(value)
+    elif key == "install":
+        return clean_install(value)
     elif key == "services":
         return clean_services(value)
     elif key in ("cmd", "cache", "artifacts", "needs", "setup"):
@@ -328,7 +350,7 @@ def _effective_cmd(cmd, setup, workdir):
 def resolve(repo, *, cmd=None, image=None, where=None, host=None, timeout_s=None,
             caches=None, artifacts=None, needs=None, cpus=None, memory_mb=None,
             default_where="auto", default_timeout=600, default_needs=(), env=None,
-            services=None):
+            services=None, install=None):
     """Merge explicit overrides, build plan/profile, adapter, and detection.
 
     Returns runner keyword arguments plus explain metadata (`adapter`, `source`,
@@ -366,6 +388,8 @@ def resolve(repo, *, cmd=None, image=None, where=None, host=None, timeout_s=None
     selected_needs = needs if needs is not None else selected.get("needs") or list(default_needs)
     selected_caches = parse_caches(selected.get("cache")) if caches is None else caches
     selected_setup = selected.get("setup", [])
+    selected_install = (clean_install(install) if install is not None
+                        else selected.get("install", []))
     selected_workdir = selected.get("workdir", ".")
     if os.path.isabs(selected_workdir):
         raise ProfileError("workdir must be relative")
@@ -406,6 +430,7 @@ def resolve(repo, *, cmd=None, image=None, where=None, host=None, timeout_s=None
         "source": source,
         "schema": selected.get("schema", 1),
         "setup": selected_setup,
+        "install": selected_install,
         "workdir": selected_workdir,
         "test_summary": selected.get("test_summary"),
     }
