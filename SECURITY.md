@@ -26,6 +26,12 @@ RBAC, multi-tenancy, audit log, or rate limiting.
   result is tagged on the worker as `dispatch-deps:<hash>` and reused by matching plans; jobs run
   unprivileged in it. Only run trusted repositories; `install` is refused on native workers and local
   fallbacks.
+- `dispatch sync-agent` trusts the hub (client-token protected) to name local checkout paths and sync them to
+  workers; use `--root DIR` to restrict which local directories it may read, and run it only on hosts where
+  the hub token is trusted. Dashboard **New job**/Retry jobs wait for such a sync client.
+- Optional completion webhooks (`--webhook-url` / `DISPATCH_WEBHOOK_URL`) receive job metadata only (id, repo,
+  state, exit code, host, duration, failure summary) — never env values or logs. Treat the webhook URL as a
+  secret and terminate TLS at the receiving end.
 - Local fallback (`state=local`) executes on the requesting device. The hub cannot stop that process; use
   `where=remote` when jobs must be hub-managed and cancellable.
 - The detached `dispatch.follow` helper used by bounded MCP waits runs on the requester with the same

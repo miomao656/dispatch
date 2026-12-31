@@ -63,7 +63,9 @@ def host(http_call):
     status, body = http_call("POST", "/v1/hosts",
                              {"name": "worker-c", "slots": 1, "labels": ["linux"], "uid": 1000})
     assert status == 201
-    code, _ = http_call("POST", "/v1/hosts/worker-c/heartbeat", {"running": []},
+    code, _ = http_call("POST", "/v1/hosts/worker-c/heartbeat", {
+        "running": [], "inventory": {
+            "agent_version": "2.5.0", "features": ["docker", "install", "services"]}},
                         {"X-Dispatch-Host-Token": body["token"]})
     assert code == 200
     return {"name": "worker-c", "token": body["token"]}

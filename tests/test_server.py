@@ -56,7 +56,7 @@ def test_dashboard_progress_elapsed_and_sort_controls(http_call):
     ):
         assert needle in html, needle
     assert (html.index('id="logTitle"') < html.index('class="stats"')
-            < html.index('id="jobsTitle"'))
+            < html.index('id="newJobPanel"') < html.index('id="jobsTitle"'))
 
 
 def test_dashboard_friendly_controls_and_responsive_layout(http_call):
@@ -72,8 +72,22 @@ def test_dashboard_friendly_controls_and_responsive_layout(http_call):
         "Search repo, job, host", "Host settings", "autoRefresh", "No workers registered",
         'data-job-action="logs"', 'data-job-action="retry"', "logRequestId",
         "event.target.closest", "actionLabel",
+        'id="logDiagnosis"', 'id="liveStatus"', 'aria-label="Selected job log"',
+        'id="newJobPanel"', 'id="njRepo"', 'id="njRepoPath"', 'id="njImage"',
+        'id="njCommand"', 'id="njInstall"', 'id="njEnv"', 'id="njPreview"',
+        'id="njSubmit"', 'id="njClear"', 'id="newJobTemplate"',
+        "newJobFromForm", "submitNewJob", "updateNewJobPreview", "retryJob",
+        "retry-fix", "renderDiagnosis", "failure-note",
+        'id="notifyToggle"', 'id="contrastToggle"', 'id="shortcuts"',
+        "toggleNotifications", "applyContrast", "onGlobalKeydown",
+        "handleJobTransitions", "jobIdFromHash", "setJobHash",
+        "prefers-reduced-motion", "pointer: coarse", "body.high-contrast",
+        "focus-visible", "aria-live=\"polite\"", "aria-pressed",
+        "eligible worker", "image cached on", "dispatch sync-agent",
+        "Retry with fix", "Keyboard shortcuts",
     ):
         assert needle in html, needle
+    assert '<pre id="log" tabindex="0" aria-label="Selected job log">' in html
 
 
 def test_dashboard_favicon(http_call):
@@ -998,7 +1012,10 @@ def test_install_placement_requires_docker_and_rejects_local(http_call, manager)
                                                     "labels": ["linux"]})
     assert code == 201
     http_call("POST", "/v1/hosts/docker-install/heartbeat",
-              {"running": [], "backend": "docker"}, hdr(docker["token"]))
+              {"running": [], "backend": "docker",
+               "inventory": {"agent_version": "2.5.0",
+                             "features": ["docker", "install"]}},
+              hdr(docker["token"]))
     assert manager.store.get_job(queued["id"])["state"] == "pending_sync"
     http_call("POST", "/v1/jobs/%s/ready" % queued["id"], {})
     lease = http_call("POST", "/v1/hosts/docker-install/heartbeat", {"running": []},
@@ -1138,7 +1155,9 @@ def test_reaper_service_job_waits_for_docker_and_increments_generation(manager):
     assert changed[0]["generation"] == 2 and changed[0]["services_state"] == "[]"
     manager.store.add_host("worker-d", ["linux"], 1, "t3", 1000, "/ws")
     manager.store.touch_host("worker-d", time.time())
-    manager.heartbeat({"running": [], "protocol": 2}, "worker-d")
+    manager.heartbeat({"running": [], "protocol": 2,
+                       "inventory": {"agent_version": "2.5.0",
+                                     "features": ["docker", "install"]}}, "worker-d")
     assert manager.store.get_job("bld-service-retry")["state"] == "pending_sync"
 
 
@@ -1158,7 +1177,9 @@ def test_reaper_install_job_waits_for_docker_and_increments_generation(manager):
     assert changed[0]["generation"] == 2
     manager.store.add_host("worker-d", ["linux"], 1, "t3", 1000, "/ws")
     manager.store.touch_host("worker-d", time.time())
-    manager.heartbeat({"running": [], "protocol": 2}, "worker-d")
+    manager.heartbeat({"running": [], "protocol": 2,
+                       "inventory": {"agent_version": "2.5.0",
+                                     "features": ["docker", "install"]}}, "worker-d")
     assert manager.store.get_job("bld-install-retry")["state"] == "pending_sync"
 
 
@@ -1639,3 +1660,278 @@ def test_artifact_attempt_identity_recheck_and_lease_skip(manager, monkeypatch):
     })
     monkeypatch.setattr(manager, "_remove_artifact_for_attempt", lambda job: None)
     assert manager._lease(manager.store.get_host("worker-c"), time.time()) is None
+
+
+def test_inventory_heartbeat_validation_and_public_fields(http_call, host, manager):
+    public = http_call("GET", "/v1/hosts")[1]["hosts"]
+    worker = next(item for item in public if item["name"] == "worker-c")
+    assert worker["agent_version"] == "2.5.0"
+    assert worker["features"] == ["docker", "install", "services"]
+    assert worker["disk_free_mb"] is None and worker["cache_used_mb"] is None
+    assert worker["images"] == []
+    inventory = {
+        "agent_version": "2.6.0",
+        "features": ["install", "docker", "docker"],
+        "disk_free_mb": 1234.6,
+        "cache_used_mb": 50,
+        "images": [
+            {"name": "img:1", "id": "sha256:a", "size_mb": 10, "created": 100},
+            {"name": "dispatch-deps:x", "id": "sha256:b", "size_mb": 20, "last_used": 77},
+        ],
+    }
+    code, body = http_call("POST", "/v1/hosts/worker-c/heartbeat",
+                           {"running": [], "inventory": inventory}, hdr(host["token"]))
+    assert code == 200
+    worker = next(item for item in http_call("GET", "/v1/hosts")[1]["hosts"]
+                  if item["name"] == "worker-c")
+    assert worker["agent_version"] == "2.6.0"
+    assert worker["features"] == ["docker", "install"]
+    assert worker["disk_free_mb"] == 1234 and worker["cache_used_mb"] == 50
+    assert worker["images"][0] == {
+        "name": "img:1", "id": "sha256:a", "size_mb": 10, "created": 100,
+        "last_used": 0, "derived": False}
+    assert worker["images"][1] == {
+        "name": "dispatch-deps:x", "id": "sha256:b", "size_mb": 20, "created": 0,
+        "last_used": 77, "derived": True}
+    invalid = [
+        "bad",
+        {"agent_version": 1}, {"agent_version": "x" * 65},
+        {"features": "install"}, {"features": [""]}, {"features": [1]},
+        {"features": ["x"] * 33},
+        {"disk_free_mb": -1}, {"disk_free_mb": True}, {"disk_free_mb": "1"},
+        {"cache_used_mb": float("nan")},
+        {"images": {}}, {"images": [1]}, {"images": ["x"] * 201},
+        {"images": [{"name": ""}]}, {"images": [{"name": 1}]},
+        {"images": [{"name": "x", "id": 1}]}, {"images": [{"name": "x", "id": "i" * 129}]},
+        {"images": [{"name": "x", "size_mb": -1}]},
+        {"images": [{"name": "x", "size_mb": True}]},
+        {"images": [{"name": "x", "created": -1}]},
+        {"images": [{"name": "x", "created": "x"}]},
+        {"images": [{"name": "x", "last_used": -1}]},
+        {"images": [{"name": "x", "last_used": True}]},
+    ]
+    for value in invalid:
+        code, error = http_call("POST", "/v1/hosts/worker-c/heartbeat",
+                                {"running": [], "inventory": value}, hdr(host["token"]))
+        assert code == 400 and "inventory" in error["error"], value
+    manager.store.add_host("legacy", ["linux"], 1, "tok")
+    legacy = manager.public_host(manager.store.get_host("legacy"))
+    assert legacy["agent_version"] == "" and legacy["features"] == []
+    assert legacy["disk_free_mb"] is None and legacy["images"] == []
+    manager.store._write("UPDATE hosts SET inventory=? WHERE name=?", ("[]", "legacy"))
+    legacy = manager.public_host(manager.store.get_host("legacy"))
+    assert legacy["agent_version"] == "" and legacy["features"] == []
+
+
+def test_public_failure_diagnosis_end_to_end(http_call, host):
+    code, job = http_call("POST", "/v1/jobs", dict(SPEC, tree_id="diag-sdk"))
+    assert code == 202
+    http_call("POST", "/v1/jobs/%s/ready" % job["id"], {})
+    beat = http_call("POST", "/v1/hosts/worker-c/heartbeat", {"running": []},
+                     hdr(host["token"]))[1]
+    assert beat["lease"]["job"] == job["id"]
+    logs = ("Failed to install the following SDK components:\n"
+            "      platforms;android-37.1 Android SDK Platform 37.1\n"
+            "  The SDK directory is not writable (/opt/android-sdk-linux)\n")
+    http_call("POST", "/v1/attempts/%s/log" % job["id"],
+              {"chunk": logs, "generation": 1}, hdr(host["token"]))
+    http_call("POST", "/v1/attempts/%s/finish" % job["id"],
+              {"exit": 1, "duration": 1.0, "generation": 1}, hdr(host["token"]))
+    public = http_call("GET", "/v1/jobs/" + job["id"])[1]
+    failure = public["failure"]
+    assert failure["kind"] == "environment"
+    assert "platforms;android-37.1" in failure["summary"]
+    assert "dispatch retry %s --fix" % job["id"] in failure["hint"]
+    assert failure["install"]
+    code, cancelled = http_call("POST", "/v1/jobs", dict(SPEC, tree_id="diag-cancel"))
+    assert code == 202
+    http_call("DELETE", "/v1/jobs/" + cancelled["id"])
+    cancelled_public = http_call("GET", "/v1/jobs/" + cancelled["id"])[1]
+    assert cancelled_public["failure"]["kind"] == "cancelled"
+    code, done = http_call("POST", "/v1/jobs", dict(SPEC, tree_id="diag-done"))
+    http_call("POST", "/v1/jobs/%s/ready" % done["id"], {})
+    http_call("POST", "/v1/hosts/worker-c/heartbeat", {"running": []}, hdr(host["token"]))
+    http_call("POST", "/v1/attempts/%s/finish" % done["id"], {"exit": 0, "duration": 1.0},
+              hdr(host["token"]))
+    done_public = http_call("GET", "/v1/jobs/" + done["id"])[1]
+    assert "failure" not in done_public
+
+
+def test_queue_reason_paths(manager):
+    def reason(job, mgr=None):
+        row = {
+            "state": "queued", "repo": "r", "needs": '["linux"]', "services": "[]",
+            "install": "[]", "generation": 1, "requested_host": "",
+        }
+        row.update(job)
+        return (mgr or manager)._queue_reason(row)
+
+    assert reason({"requested_host": "ghost"}) == "requested worker ghost is offline or stale"
+    assert reason({"install": '["x"]'}) == "waiting for a Docker worker with install support"
+    assert reason({"services": '["s"]'}) == "waiting for an eligible Docker worker"
+    assert reason({}) == "no eligible worker is ready"
+    manager.store.add_host("ghost", ["linux"], 1, "g", 1000, "/ws")
+    manager.store.set_host_status("ghost", "draining")
+    assert reason({"requested_host": "ghost"}) == "requested worker ghost is draining"
+    manager.store.add_host("mac", ["linux"], 1, "m", 1000, "/ws", backend="native")
+    manager.store.touch_host("mac", time.time(), backend="native")
+    assert reason({"services": '["s"]'}) == "waiting for an eligible Docker worker"
+    manager.store.add_host("dock", ["linux"], 1, "d", 1000, "/ws")
+    manager.store.touch_host("dock", time.time(), backend="docker")
+    assert reason({"install": '["x"]'}) == "waiting for a Docker worker with install support"
+    assert reason({}) == "waiting for a free worker slot"
+    manager.store.touch_host("dock", time.time(), backend="docker",
+                            inventory={"features": ["docker", "install"]})
+    assert reason({"install": '["x"]'}) == "waiting for a free worker slot"
+    # A single eligible worker with a busy repo reports the repository lock.
+    other = Manager(Store(":memory:"))
+    other.store.add_host("solo", ["linux"], 2, "s", 1000, "/ws")
+    other.store.touch_host("solo", time.time(), backend="docker",
+                           inventory={"features": ["docker", "install"]})
+    other.store.create_job({
+        "id": "bld-busy", "repo": "r", "cmd": '["x"]', "image": "i",
+        "needs": '["linux"]', "tree_id": "t", "caches": "[]", "state": "running",
+        "host": "solo", "workspace": "/ws/bld-busy", "created": time.time(),
+        "updated": time.time()})
+    assert reason({"requested_host": "solo"}, other) == "waiting for the repository lock on solo"
+    # A full single-slot worker has no eligible host at all.
+    other.store.update_host("solo", slots=1)
+    assert reason({"requested_host": "solo", "repo": "other"}, other) == "no eligible worker is ready"
+    queued = other.store.create_job({
+        "id": "bld-q", "repo": "other", "cmd": '["x"]', "image": "i",
+        "needs": '["linux"]', "tree_id": "", "caches": "[]", "state": "queued",
+        "requested": "auto", "created": time.time(), "updated": time.time()})
+    assert other.public(queued)["queue_reason"] == "no eligible worker is ready"
+
+
+def test_retry_install_override_validation_and_merge(http_call, manager):
+    store = manager.store
+
+    def make(job_id, **over):
+        base = {
+            "id": job_id, "repo": "r", "cmd": '["x"]', "image": "i",
+            "needs": '["linux"]', "tree_id": "t", "caches": "[]", "state": "failed",
+            "install": json.dumps(["echo a"]), "requested": "auto", "cancel_ack": 1,
+            "created": time.time(), "updated": time.time(), "logs": "boom",
+        }
+        base.update(over)
+        return store.create_job(base)
+
+    make("bld-r1")
+    code, body = http_call("POST", "/v1/jobs/bld-r1/retry",
+                           {"install": ["echo a", "echo b"]})
+    assert code == 200 and body["state"] == "queued" and body["generation"] == 2
+    assert json.loads(store.get_job("bld-r1")["install"]) == ["echo a", "echo b"]
+    make("bld-r2")
+    code, body = http_call("POST", "/v1/jobs/bld-r2/retry", {"install": ["echo a"]})
+    assert code == 200 and json.loads(store.get_job("bld-r2")["install"]) == ["echo a"]
+    make("bld-r3", requested="local")
+    code, error = http_call("POST", "/v1/jobs/bld-r3/retry", {"install": ["echo b"]})
+    assert code == 400 and "install requires a Docker worker" in error["error"]
+    make("bld-r4")
+    code, error = http_call("POST", "/v1/jobs/bld-r4/retry", {"install": "echo a"})
+    assert code == 400 and "install" in error["error"]
+    make("bld-r5")
+    assert manager.retry("bld-r5", [])[1] == 400
+    assert manager.retry("bld-missing", {})[1] == 404
+
+
+def test_webhook_terminal_notifications(store, monkeypatch):
+    calls = []
+
+    class InlineThread:
+        def __init__(self, target=None, args=(), daemon=None, **kwargs):
+            self.target = target
+            self.args = args
+
+        def start(self):
+            self.target(*self.args)
+
+    monkeypatch.setattr(server_mod.threading, "Thread", InlineThread)
+    manager = Manager(store, webhook_url="http://hook.example/notify")
+    monkeypatch.setattr(manager, "_send_webhook", lambda payload: calls.append(payload))
+    store.add_host("h", ["linux"], 1, "tok", 1000, "/ws")
+    now = time.time()
+    store.create_job({
+        "id": "bld-fin", "repo": "r", "cmd": '["x"]', "image": "i",
+        "needs": '["linux"]', "tree_id": "t", "caches": "[]", "state": "running",
+        "host": "h", "workspace": "/ws/bld-fin", "created": now, "updated": now})
+    logs = ("Failed to install the following SDK components:\n"
+            " platforms;android-37.1\nThe SDK directory is not writable\n")
+    manager.finish("bld-fin", {"exit": 1, "duration": 1.0, "logs": logs}, "h")
+    payload = calls[-1]
+    assert payload["event"] == "job_finished" and payload["state"] == "failed"
+    assert payload["failure"]["kind"] == "environment"
+    assert "platforms;android-37.1" in payload["text"]
+    assert payload["message"] == payload["text"]
+
+    store.create_job({
+        "id": "bld-loc", "repo": "r", "cmd": '["x"]', "image": "i",
+        "needs": '["linux"]', "tree_id": "t", "caches": "[]", "state": "local",
+        "created": now, "updated": now})
+    manager.local_result("bld-loc", {"exit": 0, "duration": 1.0, "logs": "ok",
+                                     "generation": 1})
+    assert calls[-1]["state"] == "done" and calls[-1]["failure"] is None
+
+    store.create_job({
+        "id": "bld-can", "repo": "r", "cmd": '["x"]', "image": "i",
+        "needs": '["linux"]', "tree_id": "t", "caches": "[]", "state": "queued",
+        "requested": "auto", "created": now, "updated": now})
+    manager.cancel("bld-can")
+    assert calls[-1]["state"] == "cancelled"
+    assert calls[-1]["failure"]["kind"] == "cancelled"
+
+    store.create_job({
+        "id": "bld-reap", "repo": "r", "cmd": '["x"]', "image": "i",
+        "needs": '["linux"]', "tree_id": "t", "caches": "[]", "state": "running",
+        "host": "h", "attempts": 1, "lease_until": 1, "created": 1, "updated": 1,
+        "workspace": "/ws/bld-reap"})
+    manager.reap(now=100)
+    assert calls[-1]["job_id"] == "bld-reap" and calls[-1]["state"] == "failed"
+
+    manager._notify_terminal(None)
+    manager._notify_terminal({"state": "running"})
+    quiet = Manager(store)
+    quiet._notify_terminal({"state": "failed", "id": "bld-x"})
+    assert len(calls) == 4
+
+
+def test_send_webhook_posts_json_and_swallows_errors(store, monkeypatch):
+    seen = {}
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, amount=None):
+            return b"ok"
+
+    def fake_urlopen(request, timeout):
+        seen.update(url=request.full_url, data=request.data, timeout=timeout,
+                    method=request.get_method())
+        return Response()
+
+    monkeypatch.setattr(server_mod.urllib.request, "urlopen", fake_urlopen)
+    manager = Manager(store, webhook_url="http://hook.example/notify")
+    manager._send_webhook({"job_id": "bld-1"})
+    assert seen["url"] == "http://hook.example/notify"
+    assert json.loads(seen["data"].decode()) == {"job_id": "bld-1"}
+    assert seen["timeout"] == 5 and seen["method"] == "POST"
+
+    def failing(request, timeout):
+        raise OSError("down")
+
+    monkeypatch.setattr(server_mod.urllib.request, "urlopen", failing)
+    manager._send_webhook({"job_id": "bld-2"})
+
+
+def test_jobs_without_tree_id_skip_result_cache(http_call, host):
+    spec = {key: value for key, value in SPEC.items() if key != "tree_id"}
+    job = running_job(http_call, host, spec)
+    http_call("POST", "/v1/attempts/%s/finish" % job["id"], {"exit": 0},
+              hdr(host["token"]))
+    code, again = http_call("POST", "/v1/jobs", spec)
+    assert code == 202 and again["cache_hit"] is False

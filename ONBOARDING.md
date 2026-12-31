@@ -20,7 +20,7 @@ You need the hub URL (`http://hub.example:8129`) and a **client token** (ask the
 
 ```sh
 # 1. install the client CLI + MCP bridge (pick one)
-uv tool install "git+https://github.com/miomao656/dispatch@v2.5.0"
+uv tool install "git+https://github.com/miomao656/dispatch@v2.6.0"
 # or from a checkout:  ./bootstrap.sh client
 
 # 2. point it at the hub
@@ -104,9 +104,9 @@ See [How dispatch works](docs/how-it-works.md) for placement and lifecycle diagr
 
 | Check | Expected |
 |---|---|
-| `curl -s $DISPATCH_URL/healthz` | `{"ok": true, "version": "2.5.0"}` |
-| `dispatch --version` / `dispatch-mcp --version` | `2.5.0` |
-| `dispatch doctor` | exit 0; `hub_matches: true`; `stale_bridges: []` |
+| `curl -s $DISPATCH_URL/healthz` | `{"ok": true, "version": "2.6.0"}` |
+| `dispatch --version` / `dispatch-mcp --version` | `2.6.0` |
+| `dispatch doctor` | exit 0; `hub_matches: true`; `stale_bridges: []`; no `worker_warnings` |
 | `dispatch hosts` | live workers `ready`; a stopped worker is `stale` (not eligible) |
 | First job | `exit=0 state=done`, log readable with `dispatch logs`, `cache_hit=False` |
 | Identical job again | `cache_hit=True`, near-instant |
@@ -126,6 +126,10 @@ See [How dispatch works](docs/how-it-works.md) for placement and lifecycle diagr
 | `Permission denied` inside a job | The synced tree is owned by another uid — sync again with the current CLI version. |
 | `dispatch-android-sdk:37` not found | Build it from `deploy/Dockerfile.android-sdk37` and load it on the worker; or use the default `:36` image and declare the needed SDK packages with the plan's `install` field. |
 | SDK/system package missing inside a job (for example `platforms;android-37.1`) | Add an `install` command to `.dispatch/build.json` (for example `sdkmanager --install 'platforms;android-37.1'`); the worker bakes and caches a `dispatch-deps:<hash>` image on first use. `setup` runs unprivileged and cannot write root-owned SDK directories. |
+| A job failed and you want the suggested fix | Read the `failure` block (`dispatch status <id>`, MCP `status`, or the dashboard log panel hint); run `dispatch retry <id> --fix` to apply suggested `install` commands, or pass `--install CMD`. |
+| `dispatch doctor` reports `worker_warnings` | Upgrade the worker agent (`dispatch-agent:<version>` image on Docker workers; Python wheel/venv on native workers) so its version/features match the hub (`install` support is required for install jobs). |
+| Dashboard **New job**/Retry stays `pending_sync` | Run `dispatch sync-agent` on the host with the checkout (optionally `--root DIR`), or retry from that checkout with `dispatch retry <id>` which syncs inline. |
+| Dashboard **New job** preview says no eligible worker | Check `dispatch hosts` and `dispatch explain --repo PATH`: needs labels, Docker backend, agent `install` support, and image presence are reported per worker. |
 
 ## Where to go next
 

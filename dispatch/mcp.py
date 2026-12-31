@@ -10,6 +10,7 @@ import time
 from urllib.parse import urlencode
 
 from . import __version__
+from . import preflight
 from . import profile as profiles
 from . import runner as job_runner
 from .cli import http_json
@@ -38,6 +39,8 @@ INSTRUCTIONS = (
     "detached helper process while the call returns the job id to poll. With wait=true, where=auto is "
     "placed as remote so a bounded wait does not start an implicit local run; explicit where=local runs "
     "in the detached helper process. "
+    "Failed jobs include a `failure` block with kind, summary, hint and optional install commands; "
+    "explain also returns advice and worker preflight; retry accepts install overrides or fix=true. "
     "submit accepts custom cmd/image; image defaults to auto-detection. macOS-only work (xcodebuild, "
     "iOS, CoreAudio/VST3/AU) can use a registered native macOS worker with needs=['darwin'] "
     "(image ignored); with no eligible host, where=auto falls back to local execution, while "
@@ -113,8 +116,8 @@ TOOLS = [
           ["repo_path"]),
     _tool("explain",
           "Show the resolved build plan for a repo without submitting a job: source, adapter, image, "
-          "cmd (with setup/workdir folded in), install, cache, artifacts, needs, timeout and "
-          "test_summary. "
+          "cmd (with setup/workdir folded in), install, cache, artifacts, needs, timeout, "
+          "test_summary, plan advice and worker preflight (image/derived-image availability). "
           "Uses validate defaults (remote/timeout 1800/linux).",
           {"repo_path": {"type": "string"},
            "cmd": {"type": "array", "items": {"type": "string"}},
@@ -149,8 +152,12 @@ TOOLS = [
           ["job_id"]),
     _tool("cancel", "Cancel a queued or running job.",
           {"job_id": {"type": "string"}}, ["job_id"]),
-    _tool("retry", "Re-queue a finished (done/failed/cancelled) job.",
-          {"job_id": {"type": "string"}}, ["job_id"]),
+    _tool("retry",
+          "Re-queue a finished (done/failed/cancelled) job. Optional `install` commands are "
+          "appended; `fix: true` applies the failure's suggested install commands.",
+          {"job_id": {"type": "string"},
+           "install": {"type": "array", "items": {"type": "string"}},
+           "fix": {"type": "boolean"}}, ["job_id"]),
     _tool("ack_cancel", "Acknowledge cancellation after confirming the old worker is dead.",
           {"job_id": {"type": "string"}}, ["job_id"]),
     _tool("hosts", "List worker hosts and their state.", {}, []),
@@ -176,7 +183,7 @@ def _job_summary(job):
     if not isinstance(job, dict):
         return job
     keys = ("id", "repo", "repo_path", "state", "host", "exit_code", "duration", "error", "cache_hit",
-            "elapsed", "created", "updated", "timings", "test_summary", "artifacts")
+            "elapsed", "created", "updated", "timings", "test_summary", "artifacts", "failure")
     out = {key: job[key] for key in keys if key in job}
     state = job.get("state")
     if state:
@@ -188,7 +195,8 @@ def _job_summary(job):
         out["terminal"] = terminal
         out["cancellable"] = not terminal and placement not in ("local", "cache")
         if state == "queued":
-            out["queued_reason"] = "no eligible worker is free; call hosts() and check requested where"
+            out["queued_reason"] = job.get("queue_reason") or (
+                "no eligible worker is free; call hosts() and check requested where")
         elif state == "pending_sync":
             out["queued_reason"] = "waiting for the worker to sync the checkout"
         out["next"] = "logs" if terminal else "poll"
@@ -367,7 +375,16 @@ def call_tool(name, arguments, http):
             # Keep a bounded wait from turning into an inline local build.
             resolved["where"] = "remote"
         if name == "explain":
-            return _text({"plan": profiles.redact_plan(resolved)})
+            payload = {"plan": profiles.redact_plan(resolved)}
+            advice = preflight.plan_advice(repo_path, resolved)
+            if advice:
+                payload["advice"] = advice
+            hosts_code, hosts_body = http("GET", "/v1/hosts")
+            if (hosts_code == 200 and isinstance(hosts_body, dict)
+                    and isinstance(hosts_body.get("hosts"), list)):
+                payload["preflight"] = preflight.preflight_plan(
+                    resolved, hosts_body["hosts"])
+            return _text(payload)
         run_kwargs = {
             "cmd": resolved["cmd"],
             "image": resolved["image"],
@@ -455,7 +472,8 @@ def call_tool(name, arguments, http):
                 logs = "".join(lines[-tail:])
                 truncated = True
         return _text({"status": code, "job_id": arguments["job_id"], "state": data.get("state"),
-                      "logs": logs, "truncated": truncated})
+                      "logs": logs, "truncated": truncated,
+                      "failure": data.get("failure")})
     if name == "cancel":
         if not isinstance(arguments.get("job_id"), str) or not arguments["job_id"]:
             raise ValueError("job_id is required")
@@ -464,7 +482,37 @@ def call_tool(name, arguments, http):
     if name == "retry":
         if not isinstance(arguments.get("job_id"), str) or not arguments["job_id"]:
             raise ValueError("job_id is required")
-        code, data = http("POST", "/v1/jobs/%s/retry" % arguments["job_id"], {})
+        install = arguments.get("install")
+        if install is not None:
+            try:
+                install = profiles.clean_install(install)
+            except profiles.ProfileError as exc:
+                raise ValueError(str(exc)) from None
+        fix = arguments.get("fix", False)
+        if not isinstance(fix, bool):
+            raise ValueError("fix must be a boolean")
+        job_id = arguments["job_id"]
+        body = {}
+        if fix:
+            code, job = http("GET", "/v1/jobs/" + job_id)
+            if code != 200 or not isinstance(job, dict):
+                return _text({"status": code, "error": (
+                    job.get("error") if isinstance(job, dict) else str(job))},
+                    is_error=True)
+            failure = job.get("failure") if isinstance(job.get("failure"), dict) else {}
+            suggested = (failure.get("install")
+                         if isinstance(failure.get("install"), list) else [])
+            if not suggested:
+                return _text({"status": 422,
+                              "error": "no automatic fix is available for this job"},
+                             is_error=True)
+            install = list(install or [])
+            for command in suggested:
+                if command not in install:
+                    install.append(command)
+        if install:
+            body["install"] = install
+        code, data = http("POST", "/v1/jobs/%s/retry" % job_id, body)
         return _text({"status": code, "job": data}, is_error=code >= 400)
     if name == "ack_cancel":
         if not isinstance(arguments.get("job_id"), str) or not arguments["job_id"]:
@@ -478,7 +526,20 @@ def call_tool(name, arguments, http):
         return _text({"status": code, "hosts": data.get("hosts", []) if isinstance(data, dict) else []},
                      is_error=code != 200)
     if name == "images":
-        return _text({"images": profiles.DEFAULT_IMAGES})
+        payload = {"images": profiles.DEFAULT_IMAGES, "hosts": {}}
+        code, data = http("GET", "/v1/hosts")
+        if code == 200 and isinstance(data, dict) and isinstance(data.get("hosts"), list):
+            for host in data["hosts"]:
+                if not isinstance(host, dict) or not isinstance(host.get("name"), str):
+                    continue
+                payload["hosts"][host["name"]] = {
+                    "agent_version": host.get("agent_version") or "",
+                    "features": host.get("features") if isinstance(host.get("features"), list) else [],
+                    "disk_free_mb": host.get("disk_free_mb"),
+                    "cache_used_mb": host.get("cache_used_mb"),
+                    "images": host.get("images") if isinstance(host.get("images"), list) else [],
+                }
+        return _text(payload)
     raise ValueError("unknown tool %r" % name)
 
 

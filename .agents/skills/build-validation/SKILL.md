@@ -23,7 +23,8 @@ commands/overrides.
   `where="remote"` queues. Native workers ignore `image` and Docker CPU/memory limits; project toolchains
   (Xcode, Rust, ffmpeg) must be installed on the Mac itself. Intel macOS cannot run arm64-only prebuilt
   dependencies (e.g. `ort-sys`); use Apple Silicon for those.
-- If an image lacks a system library, report the image gap; don't switch to local Linux builds.
+- If an image lacks a system library, don't switch to local Linux builds: add an `install` command (see
+  below) or report the gap if it cannot be fixed in a plan.
 - If a build needs extra OS/SDK packages (for example Android `platforms;android-37.1` via `sdkmanager`,
   or `apt-get install`), add the root command to the plan's `install` list (or `submit(..., install=[...])`)
   instead of editing the image: a Docker worker runs it once as root, caches the derived
@@ -38,8 +39,11 @@ Android `ghcr.io/cirruslabs/android-sdk:36`, or optional API-37 image `dispatch-
 ## How
 
 1. `validate` with `repo_path` (absolute local path). It uses `.dispatch/build.json` schema 2 or
-   `.dispatch.toml` (including `adapter`, `setup`, `install`, `workdir`, `test_summary`) and adapters/auto-detection for
-   `cmd`, `image`, cache and defaults; explicit `cmd`/`image`/`where`/`host`/`timeout_s` override. Defaults:
+   `.dispatch.toml` (including `adapter`, `setup`, `install`, `android_sdk`/`apt` presets, `workdir`,
+   `test_summary`) and adapters/auto-detection for `cmd`, `image`, cache and defaults; explicit
+   `cmd`/`image`/`where`/`host`/`timeout_s` override. `explain(repo_path)` adds build advice and worker
+   preflight (eligibility, image/derived `dispatch-deps` cache status); `dispatch prepare --repo PATH`
+   prewarms the derived image. Defaults:
    `where=remote`, `wait=false`, `timeout=1800`, `needs=["linux"]`. For a custom build use
    `submit(repo_path, cmd, image, ...)`; `image` may be omitted/`auto`, and `images` lists known defaults.
 2. `status` with the returned id until `state` is `done`, `failed` or `cancelled`. Pass `wait=true` to
@@ -47,8 +51,13 @@ Android `ghcr.io/cirruslabs/android-sdk:36`, or optional API-37 image `dispatch-
    returns the final summary if the job finishes, or the job id to poll while sync/local work continues in a
    detached `dispatch.follow` helper. Blocking responses do not inline logs; use `logs(job_id)`.
 3. Read the compact result first; `status` returns the full log and timings. A `cache_hit: true` job returns
-   the log of the run that populated the cache.
-4. `cancel` to stop work you no longer need; `retry` to re-queue a finished job; `hosts` to check drain state.
+   the log of the run that populated the cache. Failed jobs include a `failure` block
+   (`kind`/`summary`/`hint`/optional `install`); apply its suggestion with `retry(job_id, fix=true)` or
+   `retry(job_id, install=[...])`, or CLI `dispatch retry <id> --fix`. Dashboard/retried jobs need a sync
+   client (`dispatch retry` on the checkout host or `dispatch sync-agent`).
+4. `cancel` to stop work you no longer need; `retry` to re-queue a finished job; `hosts` to check drain state
+   and worker agent version/features/inventory; `doctor` (with `--fix`) to clear stale bridges/outdated
+   workers.
 5. If a job fails in a way that looks environmental, reproduce the same command locally once before reporting a
    dispatch bug — the service runs the same image and command.
 6. CLI fallback: `dispatch run --repo <path> --image <img> -- <cmd>`; the installed wrapper sources

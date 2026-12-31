@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS hosts (
   workspace_root TEXT NOT NULL DEFAULT '',
   backend TEXT NOT NULL DEFAULT 'docker',
   protocol INTEGER NOT NULL DEFAULT 1,
+  inventory TEXT NOT NULL DEFAULT '{}',
   running TEXT NOT NULL DEFAULT '[]',
   status TEXT NOT NULL DEFAULT 'ready',
   last_seen REAL NOT NULL DEFAULT 0
@@ -106,6 +107,10 @@ class Store:
             if "protocol" not in cols:
                 self._db.execute(
                     "ALTER TABLE hosts ADD COLUMN protocol INTEGER NOT NULL DEFAULT 1")
+                self._db.commit()
+            if "inventory" not in cols:
+                self._db.execute(
+                    "ALTER TABLE hosts ADD COLUMN inventory TEXT NOT NULL DEFAULT '{}'")
                 self._db.commit()
             if "running" not in cols:
                 self._db.execute(
@@ -219,7 +224,7 @@ class Store:
         return self.get_host(name)
 
     def touch_host(self, name, now, workspace_root=None, backend=None, protocol=None,
-                   running=None):
+                   running=None, inventory=None):
         if backend is not None and backend not in ("docker", "native"):
             raise ValueError("backend must be docker or native")
         if protocol is not None and (isinstance(protocol, bool)
@@ -234,6 +239,8 @@ class Store:
             fields["protocol"] = protocol
         if running is not None:
             fields["running"] = json.dumps(sorted(set(running)))
+        if inventory is not None:
+            fields["inventory"] = json.dumps(inventory, sort_keys=True)
         sets = ",".join("%s=?" % key for key in fields)
         self._write("UPDATE hosts SET %s WHERE name=?" % sets,
                     list(fields.values()) + [name])
@@ -284,7 +291,8 @@ class Store:
         allowed = {"state", "host", "ssh_host", "workspace", "exit_code", "duration",
                    "attempts", "cache_hit", "lease_until", "logs", "error", "updated",
                    "tree_id", "artifacts", "test_summary", "idempotency_key", "synced_at",
-                   "started_at", "finished_at", "cancel_ack", "generation", "services_state"}
+                   "started_at", "finished_at", "cancel_ack", "generation", "services_state",
+                   "install"}
         bad = set(fields) - allowed
         if bad:
             raise ValueError("cannot update %s" % sorted(bad))
@@ -336,7 +344,8 @@ class Store:
         allowed = {"state", "host", "ssh_host", "workspace", "exit_code", "duration",
                    "attempts", "cache_hit", "lease_until", "logs", "error", "updated",
                    "tree_id", "artifacts", "test_summary", "idempotency_key", "synced_at",
-                   "started_at", "finished_at", "cancel_ack", "generation", "services_state"}
+                   "started_at", "finished_at", "cancel_ack", "generation", "services_state",
+                   "install"}
         bad = set(fields) - allowed
         if bad:
             raise ValueError("cannot update %s" % sorted(bad))

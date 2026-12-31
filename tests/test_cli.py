@@ -196,26 +196,39 @@ def test_http_json_http_error(monkeypatch):
 
 def test_doctor_reports_versions_and_stale_bridges(capsys):
     ps_output = "\n".join([
-        "  123 Mon Jan  1 10:00:00 2024 /usr/bin/python -P -m dispatch.mcp",
-        "  456 Tue Jan  2 10:00:00 2024 python /x/dispatch-mcp",
-        "  789 Tue Jan  2 10:00:00 2024 python other.py",
+        "  123   100 Mon Jan  1 10:00:00 2024 /usr/bin/python -P -m dispatch.mcp",
+        "  100     1 Mon Jan  1 09:00:00 2024 next-server (v16.5.1)",
+        "  456     1 Tue Jan  2 10:00:00 2024 python /x/dispatch-mcp",
+        "  789     1 Tue Jan  2 10:00:00 2024 python other.py",
         "  bad line",
-        "  999 NotADate x y z python -m dispatch.mcp",
+        "  999     1 NotADate x y z python -m dispatch.mcp",
+        "  xx      1 Mon Jan  1 10:00:00 2024 python -m dispatch.mcp",
     ])
     newest = time.mktime(time.strptime("2024-01-01 12:00:00", "%Y-%m-%d %H:%M:%S"))
 
     def old_hub(method, path):
-        assert (method, path) == ("GET", "/healthz")
-        return 200, {"version": "0.0.0"}
+        if (method, path) == ("GET", "/healthz"):
+            return 200, {"version": "0.0.0"}
+        assert (method, path) == ("GET", "/v1/hosts")
+        return 200, {"hosts": []}
 
     report = cli.doctor_report(old_hub, ps_output=ps_output, newest_mtime=newest)
     assert report["hub_version"] == "0.0.0" and report["hub_matches"] is False
     assert [b["pid"] for b in report["bridges"]] == [123, 456]
+    assert report["bridges"][0]["parent"] == "pi-web"
+    assert report["bridges"][1]["parent"] == "unknown"
+    assert cli._bridge_parent_label("/Applications/DeepSeek Harness.app/x") == "dsh"
+    assert cli._bridge_parent_label("python -m dispatch.mcp") == "dispatch"
+    assert cli._bridge_parent_label("") == "unknown"
     assert report["stale_bridges"] == [123] and report["ok"] is False
     assert cli.cmd_doctor(old_hub, ps_output=ps_output, newest_mtime=newest) == 1
     assert json.loads(capsys.readouterr().out)["stale_bridges"] == [123]
 
-    ok_hub = lambda method, path: (200, {"version": cli.__version__})
+    def ok_hub(method, path):
+        if path == "/v1/hosts":
+            return 200, {"hosts": []}
+        return 200, {"version": cli.__version__}
+
     assert cli.doctor_report(ok_hub, ps_output="", newest_mtime=newest)["ok"] is True
     assert cli.cmd_doctor(ok_hub, ps_output="", newest_mtime=newest) == 0
     capsys.readouterr()
@@ -229,7 +242,11 @@ def test_doctor_reports_versions_and_stale_bridges(capsys):
 
 
 def test_doctor_defaults_and_ps_failure(monkeypatch):
-    ok_hub = lambda method, path: (200, {"version": cli.__version__})
+    def ok_hub(method, path):
+        if path == "/v1/hosts":
+            return 200, {"hosts": []}
+        return 200, {"version": cli.__version__}
+
     report = cli.doctor_report(ok_hub, package_dir=__import__("os").path.dirname(cli.__file__))
     assert report["hub_matches"] is True
 
@@ -238,6 +255,72 @@ def test_doctor_defaults_and_ps_failure(monkeypatch):
 
     monkeypatch.setattr(cli.subprocess, "run", boom)
     assert cli.doctor_report(ok_hub)["bridges"] == []
+
+
+def test_doctor_flags_worker_versions_and_features(capsys):
+    def hub(method, path):
+        if path == "/healthz":
+            return 200, {"version": cli.__version__}
+        if path == "/v1/hosts":
+            return 200, {"hosts": [
+                {"name": "ok", "agent_version": cli.__version__,
+                 "features": ["docker", "install"], "backend": "docker"},
+                {"name": "old", "agent_version": "2.4.1",
+                 "features": ["docker"], "backend": "docker"},
+                {"name": "legacy", "backend": "docker"},
+                {"name": "native", "agent_version": cli.__version__,
+                 "features": "native", "backend": "native"},
+                {"name": "missing-feature", "agent_version": cli.__version__,
+                 "features": [], "backend": "docker"},
+                "not-a-dict",
+            ]}
+        raise AssertionError((method, path))
+
+    report = cli.doctor_report(hub, ps_output="", newest_mtime=0)
+    assert report["ok"] is False
+    assert [warning["host"] for warning in report["worker_warnings"]] == [
+        "old", "legacy", "missing-feature"]
+    assert report["worker_warnings"][0]["issues"] == [
+        "agent 2.4.1 != hub %s" % cli.__version__,
+        "missing install feature (upgrade worker to 2.5.0+)"]
+    assert "agent version unknown" in report["worker_warnings"][1]["issues"][0]
+    assert report["worker_warnings"][2]["issues"] == [
+        "missing install feature (upgrade worker to 2.5.0+)"]
+    # A malformed /v1/hosts response is tolerated without worker warnings.
+    report = cli.doctor_report(
+        lambda method, path: (200, {"version": cli.__version__}) if path == "/healthz"
+        else (500, {"error": "no hosts"}), ps_output="", newest_mtime=0)
+    assert report["ok"] is True and report["worker_warnings"] == []
+
+
+def test_doctor_fix_terminates_stale_bridges(capsys, monkeypatch):
+    stale_ps = "\n".join([
+        "  123   100 Mon Jan  1 10:00:00 2024 /usr/bin/python -P -m dispatch.mcp",
+        "  100     1 Mon Jan  1 09:00:00 2024 next-server (v16.5.1)",
+    ])
+    outputs = [stale_ps, ""]
+    monkeypatch.setattr(cli.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout=outputs.pop(0)))
+    killed = []
+    monkeypatch.setattr(cli.os, "kill", lambda pid, sig: killed.append((pid, sig)))
+    monkeypatch.setattr(cli.time, "sleep", lambda seconds: None)
+
+    def hub(method, path):
+        if path == "/healthz":
+            return 200, {"version": cli.__version__}
+        return 200, {"hosts": []}
+
+    assert cli.cmd_doctor(hub, fix=True) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["fixed_bridges"] == [123]
+    assert report["stale_bridges"] == [] and report["ok"] is True
+    assert killed == [(123, cli.signal.SIGTERM)]
+
+    # A failed kill leaves the report stale and exits non-zero.
+    monkeypatch.setattr(cli.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout=stale_ps))
+    monkeypatch.setattr(cli.os, "kill", lambda pid, sig: (_ for _ in ()).throw(OSError("gone")))
+    assert cli.cmd_doctor(hub, fix=True) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["fixed_bridges"] == [] and report["stale_bridges"] == [123]
 
 
 def _fake_subprocess(rsync=True, rsync_rc=0, tar_rc=0):

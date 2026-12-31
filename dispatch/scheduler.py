@@ -12,6 +12,28 @@ def host_active(host, now, staleness):
     return host["status"] == "ready" and host_fresh(host, now, staleness)
 
 
+def host_inventory(host):
+    """Return the worker-reported inventory dict (never raises)."""
+    raw = host.get("inventory")
+    if raw is None and isinstance(host.get("features"), list):
+        return {"features": host["features"]}
+    if isinstance(raw, dict):
+        return raw
+    try:
+        value = json.loads(raw or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def host_features(host):
+    """Return the worker's advertised feature list."""
+    features = host_inventory(host).get("features")
+    if not isinstance(features, list):
+        return []
+    return [feature for feature in features if isinstance(feature, str)]
+
+
 def host_eligible(host, spec, running, now, staleness):
     if not host_active(host, now, staleness):
         return False
@@ -23,6 +45,8 @@ def host_eligible(host, spec, running, now, staleness):
         return False
     if ((spec.get("services") or spec.get("install"))
             and host.get("backend", "native") != "docker"):
+        return False
+    if spec.get("install") and "install" not in host_features(host):
         return False
     needs = set(spec.get("needs") or [])
     labels = set(json.loads(host["labels"] or "[]"))

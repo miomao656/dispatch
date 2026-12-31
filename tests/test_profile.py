@@ -123,7 +123,8 @@ def test_resolve_overrides_profile_and_detection(tmp_path):
         "host": "worker-c", "timeout": 10, "caches": [{"path": "x", "key": "y"}],
         "artifacts": ["a"], "needs": ["linux"], "cpus": 2, "memory_mb": 512,
         "adapter": None, "source": "none", "schema": 1, "setup": [],
-        "install": [], "workdir": ".", "test_summary": None, "env": {}, "services": [],
+        "install": [], "android_sdk": [], "apt": [],
+        "workdir": ".", "test_summary": None, "env": {}, "services": [],
     }
 
 
@@ -212,6 +213,58 @@ def test_install_commands_are_validated_and_resolved(tmp_path):
     assert profile.resolve(tmp_path, install=[])["install"] == []
     redacted = profile.redact_plan(resolved)
     assert redacted["install"] == resolved["install"]
+
+
+def test_install_presets_compile_validate_and_override(tmp_path):
+    assert profile.android_sdk_command(["platforms;android-37.1"]) == (
+        "/opt/android-sdk-linux/cmdline-tools/latest/bin/sdkmanager "
+        "--sdk_root=/opt/android-sdk-linux --install 'platforms;android-37.1'")
+    assert profile.android_sdk_command(
+        ["platforms;android-37.1", "build-tools;37.0.0"]).endswith(
+        "--install 'platforms;android-37.1' 'build-tools;37.0.0'")
+    assert profile.apt_command(["jq", "ca-certificates"]) == (
+        "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y "
+        "--no-install-recommends jq ca-certificates")
+    bad_android = ["platforms;android-37.1;rm", "platforms;android-x", "not-a-package",
+                   ["platforms;android-37.1", 1], ["platforms;android-37.1"] * 17, "x"]
+    for bad in bad_android:
+        with pytest.raises(profile.ProfileError):
+            profile.clean_android_sdk(bad)
+    bad_apt = [["Bad"], ["a b"], ["a", 1], ["jq"] * 33, "jq"]
+    for bad in bad_apt:
+        with pytest.raises(profile.ProfileError):
+            profile.clean_apt(bad)
+    assert profile._check("android_sdk", ["platforms;android-37.1"]) == [
+        "platforms;android-37.1"]
+    assert profile._check("apt", ["jq"]) == ["jq"]
+    (tmp_path / ".dispatch").mkdir()
+    plan = {
+        "schema": 2, "cmd": ["echo", "ok"], "image": "img",
+        "install": ["echo base"],
+        "android_sdk": ["platforms;android-37.1", "build-tools;37.0.0"],
+        "apt": ["jq"],
+    }
+    (tmp_path / ".dispatch" / "build.json").write_text(json.dumps(plan))
+    resolved = profile.resolve(tmp_path)
+    assert resolved["android_sdk"] == ["platforms;android-37.1", "build-tools;37.0.0"]
+    assert resolved["apt"] == ["jq"]
+    assert resolved["install"] == [
+        "echo base",
+        profile.android_sdk_command(["platforms;android-37.1", "build-tools;37.0.0"]),
+        profile.apt_command(["jq"]),
+    ]
+    override = profile.resolve(tmp_path, install=["echo override"])
+    assert override["install"] == ["echo override"]
+    assert profile.redact_plan(resolved)["android_sdk"] == ["platforms;android-37.1", "build-tools;37.0.0"]
+
+
+def test_install_image_tag_is_stable_and_env_sensitive():
+    tag = profile.install_image_tag("sha256:base", ["echo one"], {"A": "1"})
+    assert tag.startswith("dispatch-deps:") and len(tag) == len("dispatch-deps:") + 16
+    assert tag == profile.install_image_tag("sha256:base", ["echo one"], {"A": "1"})
+    assert tag != profile.install_image_tag("sha256:other", ["echo one"], {"A": "1"})
+    assert tag != profile.install_image_tag("sha256:base", ["echo two"], {"A": "1"})
+    assert tag != profile.install_image_tag("sha256:base", ["echo one"], {"A": "2"})
 
 
 def test_build_json_validation_errors(tmp_path):

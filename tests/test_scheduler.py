@@ -53,14 +53,30 @@ def test_service_jobs_require_docker_and_never_fall_back_local():
 def test_install_jobs_require_docker_and_never_fall_back_local():
     native = dict(host(), backend="native")
     docker = dict(host(), backend="docker")
+    capable = dict(docker, inventory=json.dumps({"features": ["docker", "install"]}))
     spec = {"needs": ["linux"], "install": True}
     assert not scheduler.host_eligible(native, spec, 0, 1000, 30)
-    assert scheduler.host_eligible(docker, spec, 0, 1000, 30)
+    assert not scheduler.host_eligible(docker, spec, 0, 1000, 30)
+    assert scheduler.host_eligible(capable, spec, 0, 1000, 30)
     assert scheduler.decide(spec, [native], {}, 1000, 30, "/ws", "j") == {
         "where": "queue"}
-    assert scheduler.decide(dict(spec, where="local"), [docker], {}, 1000, 30,
+    assert scheduler.decide(dict(spec, where="local"), [capable], {}, 1000, 30,
                             "/ws", "j") == {"where": "queue"}
-    assert scheduler.decide(spec, [docker], {}, 1000, 30, "/ws", "j")["where"] == "remote"
+    assert scheduler.decide(spec, [capable], {}, 1000, 30, "/ws", "j")["where"] == "remote"
+    assert scheduler.decide(spec, [docker], {}, 1000, 30, "/ws", "j") == {"where": "queue"}
+
+
+def test_host_inventory_and_features_are_tolerant():
+    assert scheduler.host_inventory({"inventory": '{"features": ["install"]}'}) == {
+        "features": ["install"]}
+    assert scheduler.host_inventory({"inventory": "bad"}) == {}
+    assert scheduler.host_inventory({"inventory": "[]"}) == {}
+    assert scheduler.host_inventory({"inventory": {"features": "install"}}) == {
+        "features": "install"}
+    assert scheduler.host_features({"inventory": '{"features": ["install", 1, "x"]}'}) == [
+        "install", "x"]
+    assert scheduler.host_features({}) == []
+    assert scheduler.host_features({"inventory": {"features": "install"}}) == []
 
 
 def test_pick_host_prefers_least_loaded_then_name():

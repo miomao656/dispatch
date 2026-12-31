@@ -31,8 +31,12 @@ syncs the source tree straight to that worker; and the worker streams logs and r
 - **Any harness or shell** — CLI, MCP, and an HTTP API; agents get `submit`, `validate`, `explain`, logs, and retries.
 - **Fast, safe workers** — Docker jobs drop all capabilities and run non-root; native macOS/Windows workers are supported.
 - **Warm caches** — per-worker dependency caches (including Gradle by default), result caching, and no inbound ports.
-- **Clear operations** — a responsive dashboard with the Job log / events card on top, filters/search, host load, retries and artifacts.
-- **Easy upgrades** — `dispatch doctor` compares CLI/hub versions and flags stale MCP bridges.
+- **Clear operations** — a responsive dashboard with the Job log / events card on top, New job form,
+  failure hints and retry-with-fix, filters/search, host load, notifications, retries and artifacts.
+- **Plan-aware, diagnosable runs** — `run` inherits build-plan defaults, `explain` shows preflight/derived-image
+  cache status and advice, failures carry a kind/summary/hint (+ install fix), and `retry --fix` recovers.
+- **Easy upgrades** — `dispatch doctor` compares CLI/hub versions, flags stale MCP bridges (with parent) and
+  outdated workers, and can terminate stale bridges with `--fix`.
 
 ## Quick start
 
@@ -42,7 +46,7 @@ You need the hub URL and a client token. With the bootstrap wrappers, configurat
 `~/.config/dispatch/client.env`:
 
 ```bash
-./bootstrap.sh client                 # or: uv tool install "git+https://github.com/miomao656/dispatch@v2.5.0"
+./bootstrap.sh client                 # or: uv tool install "git+https://github.com/miomao656/dispatch@v2.6.0"
 dispatch doctor                       # local + hub versions match, no stale MCP bridges
 dispatch hosts                        # live workers say "ready"; stopped ones are "stale"
 dispatch run --repo ~/projects/my-app --image python:3.14-slim -- 'python3 -m pytest -q'
@@ -97,16 +101,19 @@ See [Running jobs from MCP](#from-an-mcp-harness) and [docs/harness-integration.
 
 | Command | What it does |
 |---|---|
-| `dispatch hosts` | List workers with `ready` / draining / `stale` status and slot counts. |
-| `dispatch run --repo PATH --image IMG -- CMD…` | Submit, sync and wait for a custom command. |
-| `dispatch validate --repo PATH [--wait]` | Run a repo's `.dispatch/build.json` / `.dispatch.toml` / detected plan. |
-| `dispatch explain --repo PATH` | Show the resolved plan, caches and env keys without submitting. |
-| `dispatch jobs` · `dispatch status <id>` · `dispatch logs <id>` | Inspect jobs and output. |
-| `dispatch cancel <id>` · `dispatch retry <id>` | Cancel active work or retry a terminal job. |
+| `dispatch hosts` | List workers with status, slots, agent version/features, disk/cache and image inventory. |
+| `dispatch run --repo PATH [-- CMD…]` | Submit, sync and wait; inherits the build plan and overrides only the flags you pass. |
+| `dispatch validate --repo PATH [--cmd CMD…] [--wait]` | Run a repo's `.dispatch/build.json` / `.dispatch.toml` / detected plan (optional command override). |
+| `dispatch explain --repo PATH` | Show the resolved plan, advice and worker preflight (base/derived image cache status). |
+| `dispatch prepare --repo PATH` | Prewarm the plan's derived dependency image on a Docker worker. |
+| `dispatch init --repo PATH [--print] [--force]` | Detect a project and write a starter `.dispatch/build.json` (Gradle compileSdk → image/android_sdk). |
+| `dispatch jobs` · `dispatch status <id>` · `dispatch logs <id> [-f]` · `dispatch watch <id>` | Inspect jobs, follow logs and state until terminal. |
+| `dispatch cancel <id>` · `dispatch retry <id> [--fix] [--install CMD] [--wait]` | Cancel active work, retry a terminal job, or apply a failure's suggested fix. |
+| `dispatch sync-agent [--root DIR] [--once]` | Sync `pending_sync` jobs from local checkouts (enables dashboard/retry jobs). |
 | `dispatch ack-cancel <id>` | Acknowledge cancellation after confirming a dead worker. |
-| `dispatch doctor` | Compare local/hub versions and detect stale MCP bridges. |
+| `dispatch doctor [--fix]` | Compare local/hub versions, flag stale bridges (with parent) and worker version/feature gaps. |
 | `dispatch --version` · `dispatch-mcp --version` | Print the installed CLI / bridge version. |
-| `dispatch images` · `dispatch metrics` | Show built-in images or Prometheus metrics. |
+| `dispatch images [--host HOST]` · `dispatch metrics` | Show images plus worker inventories (derived images, size, age/last used) or Prometheus metrics. |
 | `dispatch host-add` / `host-rotate` / `host-remove` / `drain` / `undrain` | Manage workers. |
 
 ## How it works
@@ -192,6 +199,7 @@ Put a `.dispatch/build.json` at the repository root (schema 2, JSON). Fields:
 | `adapter` | `cargo`, `pytest`, `node`, or `gradle` defaults; `cmd` overrides the default command. |
 | `cmd` · `workdir` · `setup` | Command argv; relative working directory; shell setup steps before `cmd`. |
 | `install` | Root shell commands run once to bake dependencies into a cached worker image (see below). |
+| `android_sdk` · `apt` | Declarative presets compiled into `install` commands (`sdkmanager --install …` / `apt-get install …`). |
 | `image` · `needs` · `where` · `host` | Container image, worker labels, placement, and optional worker pin. |
 | `cache` | Persistent worker caches as `PATH=KEY` entries. |
 | `env` · `services` | Job environment and Docker sidecar definitions (see below). |
@@ -235,6 +243,34 @@ generated Dockerfile (no workspace, cache or secret mounts). Use them for missin
 (`apt-get`, `sdkmanager`, …). `install` jobs require a Docker worker: auto placement queues until one is
 available, `where=local` is rejected, and native/local execution refuses them. `setup` remains per-job
 non-root shell steps run before `cmd`.
+
+`android_sdk` and `apt` are optional package presets. `android_sdk: ["platforms;android-37.1"]`
+compiles to `sdkmanager --sdk_root=/opt/android-sdk-linux --install 'platforms;android-37.1'`; `apt: ["jq"]`
+compiles to a non-interactive `apt-get update && apt-get install -y --no-install-recommends jq`. They append
+to explicit `install` commands; an explicit `install` override (CLI/MCP/API) replaces both. `dispatch init`
+uses these presets when it detects a project.
+
+### Diagnosing failures, retries and preflight
+
+Failed jobs carry a `failure` block in the API, `dispatch status`, MCP `status`/`logs`, and the dashboard log
+panel: `kind` (`environment`, `resource`, `timeout`, `infra`, `build`, `test`, `cancelled`), a plain-language
+`summary`, a `hint`, and — for known infrastructure gaps such as a missing Android SDK platform — `install`
+commands that fix it.
+
+```bash
+dispatch retry <job-id> --fix            # append the failure's suggested install commands and requeue
+dispatch retry <job-id> --install CMD    # append your own install command
+dispatch retry <job-id> --wait           # sync/requeue and follow to completion
+```
+
+`dispatch run` now inherits `image`, `cmd`, `env`, `cache`, `needs`, `where`, `timeout_s`, `install` and
+`android_sdk`/`apt` from the repo's build plan; flags you pass override only those fields. `dispatch validate`
+accepts a trailing `--cmd ...` override. `dispatch explain` adds `advice` (for example, “compileSdk 37.1 is not
+covered by this image; add android_sdk”) and `preflight`: per-worker eligibility, missing labels, Docker/agent
+`install` support, base-image presence, the computed `dispatch-deps:<hash>` tag and whether it is cached
+there. `dispatch prepare --repo PATH` submits a no-op job with the plan's install steps to prewarm that image.
+`dispatch init --repo PATH` detects Cargo/Gradle/Python/Node projects and writes a starter plan (Gradle:
+auto-selects `dispatch-android-sdk:37` for compileSdk 37 and adds the matching `android_sdk` package).
 
 `env` maps variable names to string values for the job container; `services` declares Docker sidecars with a
 unique DNS-safe `name`, a safe `image`, optional string `env`, and a required `ready` probe (non-empty shell
@@ -307,9 +343,7 @@ Then reference it in a build plan (example for an Android repo with the wrapper 
   "adapter": "gradle",
   "image": "dispatch-android-sdk:37",
   "workdir": "androidApp",
-  "install": [
-    "/opt/android-sdk-linux/cmdline-tools/latest/bin/sdkmanager --sdk_root=/opt/android-sdk-linux --install 'platforms;android-37.1'"
-  ],
+  "android_sdk": ["platforms;android-37.1"],
   "env": {
     "ANDROID_HOME": "/opt/android-sdk-linux",
     "ANDROID_SDK_ROOT": "/opt/android-sdk-linux",
@@ -324,8 +358,8 @@ Then reference it in a build plan (example for an Android repo with the wrapper 
 ```
 
 The baked image ships `platforms;android-37.0`; when the project needs another installed SDK component (for
-example `compileSdk 37.1`, or `build-tools;37.0.0`), add it to `install`. The agent runs `sdkmanager` once as
-root in a generated Docker build, caches the resulting `dispatch-deps:<hash>` image on that worker, and later jobs start from it without
+example `compileSdk 37.1`, or `build-tools;37.0.0`), declare it with `android_sdk` (or raw `install`). The
+agent runs `sdkmanager` once as root in a generated Docker build, caches the resulting `dispatch-deps:<hash>` image on that worker, and later jobs start from it without
 writing to the read-only image. No per-job SDK cache copy is needed; only the Gradle cache is mounted. Keep
 `--cache-max-mb` large enough for all caches on a host (for example `--cache-max-mb 12288` when Cargo and
 Gradle caches share a worker). See [deploy/README.md](deploy/README.md) for the image recipe and deployment
@@ -378,15 +412,36 @@ are never included. `/v1/metrics` includes a `dispatch_jobs_with_services` gauge
 Open `http://<hub>:8129/` and paste the client token (masked with a show/hide toggle). The dashboard has:
 
 - a connection-health pill and version in the header;
+- a **New job** form (repo/checkout path, image, command, workdir, needs, timeout, install lines, env
+  lines) with **Load from job** templates and a live preview of eligible workers, cached image, install
+  count and sync requirement;
 - summary cards that filter **All / Active / Passed / Failed / Cancelled**;
 - text search across job id, repo, host, state and image;
 - an auto-refresh toggle (2 s default) and **Refresh** button;
 - job progress (queued → syncing → ready → running/local → done; lifecycle, not build percentage), elapsed
-  time, test counts, exit code, cache hit and actions (Logs / Cancel / Retry / Artifact);
+  time, test counts, exit code, cache hit, queue reason, failure summary and actions (Logs / Cancel /
+  Retry / Retry with fix / Artifact);
 - the **Job log / events** card pinned at the top, with copy/clear controls and auto-refresh for the selected
-  job; job ids copy on click;
-- hosts with local/remote scope, OS, labels, load, status, and edit/drain/rotate/remove actions plus add/edit
-  settings.
+  job; it keeps the full log and now also shows the failure diagnosis (kind, summary, hint and **Retry with
+  fix**); job ids copy on click;
+- deep-linkable job URLs (`/#job/<id>`), a browser title badge for unseen finished jobs, an optional
+  **Notify** toggle for desktop notifications on job completion, and a **High contrast** toggle;
+- keyboard shortcuts (`/` focus search, `r` refresh, `?` shortcut list, `Esc` clear search/log) and
+  screen-reader state announcements without reading every log line;
+- hosts with local/remote scope, OS, labels, load, status, agent version, install capability, free disk,
+  cache usage, derived-image count/size (with a warning when derived images accumulate), and
+  edit/drain/rotate/remove actions plus add/edit settings.
+
+Dashboard **New job** and **Retry** submit jobs whose source still needs to reach the worker. Run
+`dispatch sync-agent` on a host with the checkout (optionally `--root DIR` to restrict allowed checkouts);
+it polls `pending_sync` jobs, syncs local `repo_path`s, and marks them ready. `dispatch retry <id>` on the
+checkout host syncs inline, while `--no-sync` leaves syncing to the agent. Without a sync client the job
+stays `pending_sync`/`queued` and the CLI explains why.
+
+Job completion webhooks are opt-in: start the hub with `--webhook-url` or `DISPATCH_WEBHOOK_URL`. Terminal
+finish/cancel/failure transitions POST JSON with `event: "job_finished"`, `text`/`message`, `job_id`,
+`repo`, `state`, `exit_code`, `host`, `duration` and `failure` (no env values or logs). The `text`/`message`
+fields work with chat/ntfy-style webhooks.
 
 A worker that misses its heartbeat is shown as `stale` and skipped by placement. `local` jobs execute on the
 requesting device and cannot be cancelled from the hub; stop them there or use `--where remote`. The layout
@@ -400,12 +455,14 @@ fails it.
 ### Versions, health and upgrades
 
 - `dispatch --version` and `dispatch-mcp --version` print the locally installed versions.
-- `dispatch doctor` checks that the CLI/package version matches the hub's `/healthz` version and flags any
-  long-lived `dispatch-mcp` bridge process that started before the installed source changed. It exits
-  non-zero on mismatch or stale bridges.
+- `dispatch doctor` checks that the CLI/package version matches the hub's `/healthz` version, flags any
+  long-lived `dispatch-mcp` bridge process that started before the installed source changed (with its
+  parent, e.g. `dsh` or `pi-web`), and warns about workers whose agent version/features lag the hub (an
+  old Docker agent without `install` support cannot run install jobs). It exits non-zero on any issue;
+  `dispatch doctor --fix` terminates stale bridge processes so the harness can respawn them.
 - After upgrading client-side code, start a fresh harness session/reload the MCP bridge so long-lived sessions
   pick up the new bridge code. The hub upgrade itself is a service restart; state lives in SQLite.
-- `GET /healthz` is unauthenticated and returns `{"ok": true, "version": "2.5.0"}`; all `/v1/*` endpoints need
+- `GET /healthz` is unauthenticated and returns `{"ok": true, "version": "2.6.0"}`; all `/v1/*` endpoints need
   the bearer token.
 
 ### Artifacts, timings and limits
@@ -481,9 +538,10 @@ The agent cleans up after every build; no cron or manual sweep is needed for nor
 - **Dangling untagged images** are pruned at most once per hour while idle (`image_prune_interval`, 3600 s).
   Tagged pre-pull images are never removed automatically; prune obsolete tags by hand. Keep the pre-pull list
   (`engine-ci:1.100.1`, `python:3.14-slim`, `node:24-bookworm`, `ghcr.io/cirruslabs/android-sdk:36`,
-  optional `dispatch-android-sdk:37`) and the current `dispatch-agent:<version>`. Cached dependency images
-  (`dispatch-deps:<hash>`, label `dispatch.deps=1`) are also tagged and never auto-pruned; list them with
-  `docker images --filter label=dispatch.deps=1` and remove unused tags with `docker rmi`.
+  optional `dispatch-android-sdk:37`) and the current `dispatch-agent:<version>`. Derived dependency images
+  (`dispatch-deps:<hash>`, label `dispatch.deps=1`) are tracked for last use and pruned on idle by
+  `--deps-ttl-days` (default 14) and `--deps-max` (default 4, oldest least-recently-used removed first).
+  `dispatch images [--host HOST]` shows each worker's inventory with size, creation age and last used.
 
 ### Cancellation and worker loss
 
@@ -516,10 +574,12 @@ serialized so concurrent log chunks, service states, finishes and uploads are no
 | `dispatch: command not found` | Add `~/.local/bin` to `PATH` or use the venv binary. |
 | Worker is `stale` | Its VM/agent stopped or is not heartbeating; start it or use another live worker. |
 | Job stays `queued` | A pinned/`--where remote` job is waiting for a busy worker or its pinned worker is draining; auto jobs with no eligible worker run locally. |
-| Job stays `pending_sync` | The client cannot reach the worker over SSH, or the client that synced the job exited; re-run the job and check SSH reachability. |
+| Job stays `pending_sync` | The client cannot reach the worker over SSH, the submitting client exited before syncing (e.g. a dashboard New job/Retry), or `dispatch sync-agent` is not running on the checkout host; start it or sync with `dispatch retry <id>` and check SSH reachability. |
 | MCP tools missing or stale | Start a fresh harness session; run `dispatch doctor` and `dispatch-mcp --version`; restart the app/bridge if a bridge predates the installed source. |
 | `dispatch-android-sdk:37` not found | Build it with `deploy/Dockerfile.android-sdk37` and load it on every worker (or drop `image` to use the built-in `:36` image with a custom SDK setup). |
 | Missing SDK/system dependency inside a job | Do not make the image writable; add an `install` command to the build plan (for example `sdkmanager --install 'platforms;android-37.1'`). The first job builds and caches `dispatch-deps:<hash>` on that worker. |
+| Failed job has a hint / `Retry with fix` | Inspect the `failure` block in `dispatch status <id>`, MCP `status`, or the dashboard log panel; run `dispatch retry <id> --fix` to apply suggested install commands (or pass `--install`). |
+| `queued` because of worker capabilities | Run `dispatch explain --repo <path>` for per-worker eligibility and image cache status, `dispatch hosts` for agent version/features, and `dispatch doctor` for outdated workers. |
 | `Permission denied` inside a job | The synced tree is owned by another uid; re-sync with the current CLI version. |
 | Cannot cancel a `local` job in the dashboard | Local jobs run on the requesting device; stop the command there or submit with `--where remote`. |
 
@@ -535,7 +595,7 @@ serialized so concurrent log chunks, service states, finishes and uploads are no
 | [docs/versioning.md](docs/versioning.md) | Stable interfaces, SemVer policy and release history notes. |
 | [deploy/README.md](deploy/README.md) | Hub, Docker/systemd/native workers, optional Android API-37 image. |
 | [docs/macos-native-worker.md](docs/macos-native-worker.md) | Native macOS worker verification notes and limits. |
-| [USE-CASES.md](USE-CASES.md) | Supported contract: 92 use cases → the tests proving each. |
+| [USE-CASES.md](USE-CASES.md) | Supported contract: 93 use cases → the tests proving each. |
 | [CHANGELOG.md](CHANGELOG.md) | User-visible release history. |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Development, tests, docs and release workflow. |
 | [SECURITY.md](SECURITY.md) | Vulnerability reporting, deployment security and trust boundaries. |

@@ -244,7 +244,8 @@ def test_logs_full_tail_and_errors():
     out = mcp.call_tool("logs", {"job_id": "bld-1"}, fake_http)
     payload = json.loads(out["content"][0]["text"])
     assert payload == {"status": 200, "job_id": "bld-1", "state": "done",
-                       "logs": "one\ntwo\nthree\n", "truncated": False}
+                       "logs": "one\ntwo\nthree\n", "truncated": False,
+                       "failure": None}
     out = mcp.call_tool("logs", {"job_id": "bld-1", "tail": 2}, fake_http)
     payload = json.loads(out["content"][0]["text"])
     assert payload["logs"] == "two\nthree\n" and payload["truncated"] is True

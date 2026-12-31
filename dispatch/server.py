@@ -11,11 +11,13 @@ import socket
 import sqlite3
 import threading
 import time
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 from . import __version__, scheduler
 from .artifacts import parse_bundle
+from .diagnose import diagnose_failure
 from .profile import ProfileError, clean_env, clean_install, clean_services
 from .store import TERMINAL, Store
 
@@ -31,6 +33,7 @@ DEFAULTS = {
     "max_body_bytes": 1000000,
     "max_artifact_bytes": 25 * 1024 * 1024,
     "artifact_root": os.path.expanduser("~/.local/state/dispatch/artifacts"),
+    "webhook_url": os.environ.get("DISPATCH_WEBHOOK_URL", ""),
 }
 
 SORT_FIELDS = ("created", "elapsed")
@@ -87,6 +90,69 @@ def _clean_image(value):
         return None
     value = value.strip()
     return value if IMAGE_RE.fullmatch(value) else None
+
+
+def _clean_inventory(value):
+    """Validate a worker heartbeat inventory payload; None means 'not reported'."""
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError("inventory must be an object")
+    cleaned = {}
+    version = value.get("agent_version", "")
+    if not isinstance(version, str) or len(version) > 64:
+        raise ValueError("inventory.agent_version must be a string of at most 64 chars")
+    cleaned["agent_version"] = version.strip()
+    features = value.get("features", [])
+    if (not isinstance(features, list) or len(features) > 32
+            or not all(isinstance(item, str) and item and len(item) <= 64
+                       for item in features)):
+        raise ValueError("inventory.features must be a list of short strings")
+    cleaned["features"] = sorted(set(features))
+    for key in ("disk_free_mb", "cache_used_mb"):
+        metric = value.get(key)
+        if metric is None:
+            cleaned[key] = None
+            continue
+        if (isinstance(metric, bool) or not isinstance(metric, (int, float))
+                or not math.isfinite(float(metric)) or metric < 0):
+            raise ValueError("inventory.%s must be a non-negative number" % key)
+        cleaned[key] = int(metric)
+    images = value.get("images", [])
+    if not isinstance(images, list) or len(images) > 200:
+        raise ValueError("inventory.images must be a list of at most 200 objects")
+    cleaned_images = []
+    for item in images:
+        if not isinstance(item, dict):
+            raise ValueError("inventory.images entries must be objects")
+        name = item.get("name")
+        image_id = item.get("id", "")
+        size = item.get("size_mb", 0)
+        created = item.get("created", 0)
+        last_used = item.get("last_used", 0)
+        if not isinstance(name, str) or not name or len(name) > 256:
+            raise ValueError("inventory image name must be a short string")
+        if not isinstance(image_id, str) or len(image_id) > 128:
+            raise ValueError("inventory image id must be a string")
+        if (isinstance(size, bool) or not isinstance(size, (int, float))
+                or not math.isfinite(float(size)) or size < 0):
+            raise ValueError("inventory image size_mb must be non-negative")
+        if (isinstance(created, bool) or not isinstance(created, (int, float))
+                or not math.isfinite(float(created)) or created < 0):
+            raise ValueError("inventory image created must be non-negative")
+        if (isinstance(last_used, bool) or not isinstance(last_used, (int, float))
+                or not math.isfinite(float(last_used)) or last_used < 0):
+            raise ValueError("inventory image last_used must be non-negative")
+        cleaned_images.append({
+            "name": name,
+            "id": image_id,
+            "size_mb": int(size),
+            "created": int(created),
+            "last_used": int(last_used),
+            "derived": bool(item.get("derived", name.startswith("dispatch-deps:"))),
+        })
+    cleaned["images"] = cleaned_images
+    return cleaned
 
 
 def _clean_service_states(body):
@@ -247,6 +313,7 @@ class Manager:
     def __init__(self, store=None, **cfg):
         self.cfg = dict(DEFAULTS)
         self.cfg.update(cfg)
+        self._webhook_url = self.cfg.get("webhook_url") or ""
         self.store = store if store is not None else Store(":memory:")
         self._attempt_lock = threading.RLock()
         self._placement_lock = threading.RLock()
@@ -348,8 +415,9 @@ class Manager:
             existing = self.store.find_idempotent(idem)
             if existing:
                 return existing, 202, None
-        cached = (None if artifacts else self.store.find_cache(
-            spec.get("tree_id", ""), cmd_json, image, needs_json, now,
+        tree_id = spec.get("tree_id", "")
+        cached = (None if artifacts or not tree_id else self.store.find_cache(
+            tree_id, cmd_json, image, needs_json, now,
             self.cfg["cache_ttl"], repo, env_json, services_json,
             caches_json, cpus, memory_mb, install_json))
         base = {
@@ -488,6 +556,7 @@ class Manager:
                  "logs": self._capped(job["logs"], logs), "finished_at": now}, now)
             if job is None:
                 return None, 409, {"error": "local attempt state or generation changed"}
+            self._notify_terminal(job)
             return job, 200, None
 
     def cancel(self, job_id):
@@ -501,17 +570,29 @@ class Manager:
                 "error": "local job runs on the requester; cancel it there"}
         now = time.time()
         cancel_ack = 0 if job["state"] == "running" else 1
-        return self.store.update_job(job_id, state="cancelled", lease_until=0,
-                                     cancel_ack=cancel_ack, updated=now,
-                                     finished_at=now), 200, None
+        updated = self.store.update_job(job_id, state="cancelled", lease_until=0,
+                                        cancel_ack=cancel_ack, updated=now,
+                                        finished_at=now)
+        self._notify_terminal(updated)
+        return updated, 200, None
 
-    def retry(self, job_id):
+    def retry(self, job_id, body=None):
         with self._attempt_lock:
             job = self.store.get_job(job_id)
             if not job:
                 return None, 404, {"error": "unknown job"}
+            body = {} if body is None else body
+            if not isinstance(body, dict):
+                return None, 400, {"error": "body must be a JSON object"}
+            try:
+                add_install = clean_install(body["install"]) if "install" in body else []
+            except ProfileError as exc:
+                return None, 400, {"error": str(exc)}
             if job["state"] not in TERMINAL:
                 return None, 409, {"error": "job is still %s" % job["state"]}
+            if add_install and job["requested"] == "local":
+                return None, 400, {
+                    "error": "install requires a Docker worker; resubmit with where=remote"}
             now = time.time()
             host = self.store.get_host(job.get("host") or "")
             if (host and scheduler.host_fresh(host, now, self.cfg["staleness"])
@@ -524,7 +605,51 @@ class Manager:
             updated = self.store.requeue_job(job_id, job["state"], now)
             if updated is None:
                 return None, 409, {"error": "job state changed; refresh and retry"}
+            if add_install:
+                merged = list(json.loads(job.get("install") or "[]"))
+                for command in add_install:
+                    if command not in merged:
+                        merged.append(command)
+                if merged != json.loads(job.get("install") or "[]"):
+                    updated = self.store.update_job(job_id, install=json.dumps(merged))
             return updated, 200, None
+
+    def _notify_terminal(self, job):
+        if not self._webhook_url or not isinstance(job, dict):
+            return
+        if job.get("state") not in TERMINAL:
+            return
+        failure = diagnose_failure(job)
+        text = "dispatch %s %s on %s: %s (exit %s)" % (
+            job.get("id"), job.get("repo"), job.get("host") or "local",
+            job.get("state"), job.get("exit_code"))
+        if failure and failure.get("summary"):
+            text += " — " + failure["summary"]
+        payload = {
+            "event": "job_finished",
+            "text": text,
+            "message": text,
+            "job_id": job.get("id"),
+            "repo": job.get("repo"),
+            "state": job.get("state"),
+            "exit_code": job.get("exit_code"),
+            "host": job.get("host"),
+            "duration": job.get("duration"),
+            "failure": failure,
+        }
+        threading.Thread(target=self._send_webhook, args=(payload,), daemon=True).start()
+
+    def _send_webhook(self, payload):
+        request = urllib.request.Request(
+            self._webhook_url, data=json.dumps(payload).encode(),
+            method="POST",
+            headers={"Content-Type": "application/json",
+                     "User-Agent": "dispatch/%s" % __version__})
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                response.read(1)
+        except Exception:
+            pass
 
     def ack_cancel(self, job_id):
         job = self.store.get_job(job_id)
@@ -676,6 +801,16 @@ class Manager:
         out["labels"] = json.loads(host["labels"])
         out["scope"] = _host_scope(host.get("ssh_host") or host.get("name") or "")
         out["os"] = _host_os(out["labels"])
+        inventory = _json_load(host.get("inventory"), "{}")
+        if not isinstance(inventory, dict):
+            inventory = {}
+        out["agent_version"] = inventory.get("agent_version", "")
+        features = inventory.get("features")
+        out["features"] = features if isinstance(features, list) else []
+        out["disk_free_mb"] = inventory.get("disk_free_mb")
+        out["cache_used_mb"] = inventory.get("cache_used_mb")
+        images = inventory.get("images")
+        out["images"] = images if isinstance(images, list) else []
         return out
 
     def host_name_for_token(self, token):
@@ -705,10 +840,15 @@ class Manager:
         protocol = body["protocol"] if "protocol" in body else 1
         if isinstance(protocol, bool) or not isinstance(protocol, int) or protocol < 1:
             return None, 400, {"error": "protocol must be a positive integer"}
+        try:
+            inventory = _clean_inventory(body.get("inventory"))
+        except ValueError as exc:
+            return None, 400, {"error": str(exc)}
         with self._attempt_lock:
             now = time.time()
             self.store.touch_host(host_name, now, workspace_root, backend=backend,
-                                  protocol=protocol, running=running)
+                                  protocol=protocol, running=running,
+                                  inventory=inventory)
             host = self.store.get_host(host_name) or host
             cancels = []
             for job_id in running:
@@ -915,6 +1055,7 @@ class Manager:
                  "lease_until": 0, "finished_at": now}, now)
             if updated is None:
                 return None, 409, {"error": "attempt state or generation changed"}
+            self._notify_terminal(updated)
             return updated, 200, None
 
     # -- artifacts -----------------------------------------------------
@@ -1095,6 +1236,8 @@ class Manager:
                     result = self.store.update_job_cas(job["id"], expected, update, now)
                 if result:
                     changed.append(result)
+                    if result.get("state") in TERMINAL:
+                        self._notify_terminal(result)
         cutoff = now - float(self.cfg["job_ttl"])
         with self._attempt_lock:
             for job in self.store.list_jobs():
@@ -1209,6 +1352,13 @@ class Manager:
         if include_logs:
             out["logs"] = job["logs"] or ""
         out["error"] = job["error"]
+        diagnosis = diagnose_failure(job)
+        if diagnosis:
+            out["failure"] = diagnosis
+        if job["state"] == "queued":
+            reason = self._queue_reason(job)
+            if reason:
+                out["queue_reason"] = reason
         out["elapsed"] = round(_job_elapsed(job, now), 2)
         out["artifacts"] = json.loads(job["artifacts"] or "[]")
         out["test_summary"] = (json.loads(job["test_summary"])
@@ -1228,6 +1378,50 @@ class Manager:
                             if job["duration"] is not None else None),
         }
         return out
+
+    def _queue_reason(self, job):
+        now = time.time()
+        hosts = [host for host in self.store.list_hosts()
+                 if scheduler.host_active(host, now, self.cfg["staleness"])]
+        requested = job.get("requested_host") or ""
+        if requested:
+            pool = [host for host in hosts if host["name"] == requested]
+            if not pool:
+                raw = self.store.get_host(requested)
+                if raw and raw.get("status") == "draining":
+                    return "requested worker %s is draining" % requested
+                return "requested worker %s is offline or stale" % requested
+        else:
+            pool = hosts
+        install = bool(_json_load(job.get("install"), "[]"))
+        services = bool(_json_load(job.get("services"), "[]"))
+        spec = {
+            "needs": sorted(_json_load(job.get("needs"), "[]") or []),
+            "repo": job.get("repo") or "",
+            "services": services,
+            "install": install,
+            "generation": int(job.get("generation") or 1),
+        }
+        eligible = [
+            host for host in pool
+            if scheduler.host_eligible(
+                host, spec, self.store.running_count(host["name"]), now,
+                self.cfg["staleness"])]
+        if not eligible:
+            if install and not any("install" in scheduler.host_features(host)
+                                   for host in pool):
+                return "waiting for a Docker worker with install support"
+            if install or services:
+                return "waiting for an eligible Docker worker"
+            return "no eligible worker is ready"
+        jobs = self.store.list_jobs()
+        repo = job.get("repo") or ""
+        busy_by_host = {host["name"]: scheduler.repo_busy(jobs, host["name"])
+                        for host in eligible}
+        if all(repo in busy_by_host[host["name"]] for host in eligible):
+            return "waiting for the repository lock on " + ", ".join(
+                sorted(host["name"] for host in eligible))
+        return "waiting for a free worker slot"
 
 
 class PayloadTooLarge(Exception):
@@ -1396,7 +1590,7 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/v1/jobs/") and path.endswith("/retry"):
             if not self._client_ok():
                 return self._send(401, {"error": "unauthorized"})
-            job, code, err = mgr.retry(path.split("/")[3])
+            job, code, err = mgr.retry(path.split("/")[3], body)
             return self._send(code, err if err else mgr.public(job))
         if path.startswith("/v1/jobs/") and path.endswith("/ack-cancel"):
             if not self._client_ok():
@@ -1528,11 +1722,12 @@ def main(argv=None):  # pragma: no cover - entry point
     parser.add_argument("--token", default=os.environ.get("DISPATCH_TOKEN", ""))
     parser.add_argument("--lease-ttl", type=float, default=60.0)
     parser.add_argument("--workspace-root", default="/tmp/dispatch/ws")
+    parser.add_argument("--webhook-url", default=os.environ.get("DISPATCH_WEBHOOK_URL", ""))
     args = parser.parse_args(argv)
     if not args.token and args.host not in ("127.0.0.1", "localhost", "::1"):
         parser.error("--token is required when binding to a non-loopback address")
     manager = Manager(Store(args.db), token=args.token, lease_ttl=args.lease_ttl,
-                      workspace_root=args.workspace_root)
+                      workspace_root=args.workspace_root, webhook_url=args.webhook_url)
     server, manager = make_server(args.host, args.port, manager=manager)
     threading.Thread(target=_reaper_loop, args=(manager,), daemon=True).start()
     print("dispatch on %s:%d" % (args.host, args.port), flush=True)

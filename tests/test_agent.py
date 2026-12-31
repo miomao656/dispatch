@@ -622,7 +622,8 @@ def test_native_agent_kill_and_housekeep(tmp_path, monkeypatch):
     assert "bld-1" not in agent.running
     agent.kill("missing")
     got = agent.housekeep(now=1000)
-    assert got == {"swept": [], "pruned": [], "containers": [], "images": False}
+    assert got == {"swept": [], "pruned": [], "containers": [], "images": False,
+                   "deps_pruned": []}
 
 
 def test_native_runner_success_timeout_and_consumer_exception(tmp_path):
@@ -2367,3 +2368,238 @@ def test_install_image_error_and_cancel_paths():
     with pytest.raises(ValueError, match="does not support cancellation"):
         make_agent(lambda cmd, on_line, timeout=None: 0)._ensure_install_image(
             lease_data, install, lambda line: None, threading.Event(), 10)
+
+
+def test_parse_docker_images_sizes_dates_and_derived_flag():
+    assert agent_mod.parse_image_size_mb("512B") == 0
+    assert agent_mod.parse_image_size_mb("2kB") == 0
+    assert agent_mod.parse_image_size_mb("10MB") == 10
+    assert agent_mod.parse_image_size_mb("1.5GB") == 1536
+    assert agent_mod.parse_image_size_mb("2TB") == 2 * 1024 * 1024
+    assert agent_mod.parse_image_size_mb("bad") == 0
+    assert agent_mod.parse_image_size_mb("1.2.3MB") == 0
+    assert agent_mod.parse_image_size_mb(None) == 0
+    assert agent_mod.parse_image_created("2026-12-31 18:46:05 +0000 UTC") > 0
+    assert agent_mod.parse_image_created("2026-12-31 18:46:05") > 0
+    assert agent_mod.parse_image_created("not-a-date") == 0
+    assert agent_mod.parse_image_created(None) == 0
+    images = agent_mod.parse_docker_images("\n".join([
+        "dispatch-android-sdk:37|sha256:abc|4.37GB|2026-12-31 18:46:05 +0000 UTC",
+        "dispatch-deps:e92db263bb83faec|sha256:def|10MB|bad-date",
+        "<none>:<none>|sha256:xxx|0B|2026-01-01 00:00:00 +0000 UTC",
+        "invalid-line",
+        "|sha256:missing|1MB|2026-01-01 00:00:00 +0000 UTC",
+    ]))
+    assert images == [
+        {"name": "dispatch-android-sdk:37", "id": "sha256:abc", "size_mb": 4475,
+         "created": agent_mod.parse_image_created("2026-12-31 18:46:05 +0000 UTC"),
+         "derived": False},
+        {"name": "dispatch-deps:e92db263bb83faec", "id": "sha256:def", "size_mb": 10,
+         "created": 0, "derived": True},
+    ]
+    assert agent_mod.parse_docker_images("") == []
+
+
+def test_select_derived_prune_ttl_lru_and_unknown_ages():
+    entries = [
+        {"name": "base:1", "derived": False, "created": 1},
+        {"name": "dispatch-deps:old", "derived": True, "created": 10},
+        {"name": "dispatch-deps:mid", "derived": True, "created": 50},
+        {"name": "dispatch-deps:new", "derived": True, "created": 95},
+        {"name": "dispatch-deps:unknown", "derived": True, "created": 0},
+        "not-a-dict",
+    ]
+    assert agent_mod.select_derived_prune(entries, 20, 2, now=100) == [
+        "dispatch-deps:old", "dispatch-deps:mid"]
+    assert agent_mod.select_derived_prune(entries, 0, 1, now=100) == [
+        "dispatch-deps:unknown", "dispatch-deps:old", "dispatch-deps:mid"]
+    assert agent_mod.select_derived_prune(entries, None, None, now=100) == []
+    assert agent_mod.select_derived_prune([], 10, 0, now=100) == []
+    recently_used = [
+        {"name": "dispatch-deps:old-but-used", "derived": True, "created": 1,
+         "last_used": 99},
+        {"name": "dispatch-deps:expired", "derived": True, "created": 95,
+         "last_used": 10},
+    ]
+    assert agent_mod.select_derived_prune(recently_used, 20, 5, now=100) == [
+        "dispatch-deps:expired"]
+
+
+def test_image_usage_persists_and_collect_inventory(tmp_path):
+    cache = tmp_path / "cache"
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    clock = {"now": 100.0}
+
+    def command(cmd, timeout=None, env=None):
+        return command_result(0, stdout=(
+            "dispatch-deps:old|sha256:a|1MB|2026-01-01 00:00:00 +0000 UTC\n"))
+
+    agent = agent_mod.Agent(
+        "worker-c", "http://srv", "tok", cache_root=str(cache),
+        workspace_root=str(workspace), command_runner=command,
+        clock=lambda: clock["now"])
+    agent._mark_image_used("dispatch-deps:old")
+    usage_file = cache / ".dispatch-deps-used.json"
+    assert json.loads(usage_file.read_text()) == {"dispatch-deps:old": 100.0}
+    agent._inventory = {"images": [{"name": "dispatch-deps:old"}, {"name": "other"}]}
+    agent._mark_image_used("dispatch-deps:old")
+    assert agent._inventory["images"][0]["last_used"] == 100.0
+    assert agent._inventory["images"][1] == {"name": "other"}
+    assert agent._collect_inventory()["images"][0]["last_used"] == 100.0
+
+    other = agent_mod.Agent(
+        "worker-d", "http://srv", "tok", cache_root=str(cache),
+        workspace_root=str(workspace), clock=lambda: clock["now"])
+    assert other._usage() == {"dispatch-deps:old": 100.0}
+
+    usage_file.write_text("{bad")
+    assert agent_mod.Agent(
+        "worker-e", "http://srv", "tok", cache_root=str(cache),
+        workspace_root=str(workspace))._usage() == {}
+    usage_file.write_text(json.dumps({"a": 1, "b": True, "c": "x", "d": 2.5}))
+    assert agent_mod.Agent(
+        "worker-f", "http://srv", "tok", cache_root=str(cache),
+        workspace_root=str(workspace))._usage() == {"a": 1, "d": 2.5}
+    usage_file.write_text("[]")
+    assert agent_mod.Agent(
+        "worker-g", "http://srv", "tok", cache_root=str(cache),
+        workspace_root=str(workspace))._usage() == {}
+
+    failing = agent_mod.Agent(
+        "worker-h", "http://srv", "tok", cache_root=str(tmp_path / "blocked"),
+        workspace_root=str(workspace), clock=lambda: 5)
+    original_makedirs = agent_mod.os.makedirs
+    agent_mod.os.makedirs = lambda *a, **k: (_ for _ in ()).throw(OSError("denied"))
+    try:
+        failing._mark_image_used("dispatch-deps:x")
+    finally:
+        agent_mod.os.makedirs = original_makedirs
+    assert failing._usage() == {"dispatch-deps:x": 5}
+
+
+def test_collect_inventory_heartbeat_caches_and_fallbacks(tmp_path, monkeypatch):
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    (cache / "blob").write_bytes(b"x" * (2 * 1024 * 1024))
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    clock = {"now": 0.0}
+    calls = []
+
+    def command(cmd, timeout=None, env=None):
+        calls.append(cmd)
+        return command_result(0, stdout=(
+            "dispatch-deps:old|sha256:aaa|1MB|2026-01-01 00:00:00 +0000 UTC\n"
+            "python:3.14|sha256:bbb|500MB|2026-01-01 00:00:00 +0000 UTC\n"))
+
+    sent = []
+    agent = agent_mod.Agent(
+        "worker-c", "http://srv", "tok", cache_root=str(cache),
+        workspace_root=str(workspace), command_runner=command,
+        clock=lambda: clock["now"])
+    agent.post = lambda path, body, timeout=40: sent.append(body) or {"lease": None}
+    agent.heartbeat_once()
+    inventory = sent[-1]["inventory"]
+    assert inventory["agent_version"] == agent_mod.__version__
+    assert inventory["features"] == ["docker", "install", "services"]
+    assert inventory["disk_free_mb"] > 0
+    assert inventory["cache_used_mb"] == 2
+    assert len(inventory["images"]) == 2
+    assert len(calls) == 1
+    clock["now"] = 10.0
+    agent.heartbeat_once()
+    assert len(calls) == 1  # inventory cached within inventory_interval
+    clock["now"] = 40.0
+    agent.heartbeat_once()
+    assert len(calls) == 2
+
+    native = agent_mod.Agent(
+        "mac", "http://srv", "tok", backend="native", cache_root=str(cache),
+        workspace_root=str(workspace), command_runner=lambda *a, **k: pytest.fail("docker"),
+        clock=lambda: 0)
+    native_inventory = native._collect_inventory()
+    assert native_inventory["features"] == ["native"]
+    assert native_inventory["images"] == []
+
+    failing = agent_mod.Agent(
+        "worker-d", "http://srv", "tok", cache_root=str(cache),
+        workspace_root=str(workspace),
+        command_runner=lambda cmd, timeout=None, env=None: command_result(1),
+        clock=lambda: 0)
+    assert failing._collect_inventory()["images"] == []
+    raising = agent_mod.Agent(
+        "worker-e", "http://srv", "tok", cache_root=str(cache),
+        workspace_root=str(workspace),
+        command_runner=lambda cmd, timeout=None, env=None: (_ for _ in ()).throw(OSError("no docker")),
+        clock=lambda: 0)
+    assert raising._collect_inventory()["images"] == []
+    monkeypatch.setattr(agent_mod.shutil, "disk_usage",
+                        lambda path: (_ for _ in ()).throw(OSError("stat")))
+    monkeypatch.setattr(agent_mod, "_dir_size",
+                        lambda path: (_ for _ in ()).throw(OSError("walk")))
+    fallback = failing._collect_inventory()
+    assert fallback["disk_free_mb"] is None and fallback["cache_used_mb"] == 0
+    monkeypatch.setattr(agent, "_collect_inventory",
+                        lambda: (_ for _ in ()).throw(RuntimeError("boom")))
+    clock["now"] = 100.0
+    agent.heartbeat_once()
+    assert sent[-1]["inventory"] == {
+        "agent_version": agent_mod.__version__, "features": ["docker", "install", "services"],
+        "images": []}
+
+
+def test_prune_derived_images_and_housekeep_hook(tmp_path):
+    removed = []
+
+    def command(cmd, timeout=None, env=None):
+        if cmd[:2] == ["docker", "rmi"]:
+            removed.append(cmd[2])
+            return command_result(0 if "old" in cmd[2] else 1)
+        return command_result(0, stdout=(
+            "dispatch-deps:old|sha256:a|1MB|2025-01-01 00:00:00 +0000 UTC\n"
+            "dispatch-deps:keep|sha256:b|1MB|2026-01-01 00:00:00 +0000 UTC\n"))
+
+    agent = agent_mod.Agent(
+        "worker-c", "http://srv", "tok", cache_root=str(tmp_path / "cache"),
+        workspace_root=str(tmp_path / "ws"), command_runner=command,
+        deps_ttl_s=100, deps_max=1, clock=lambda: 0)
+    agent._inventory = {"images": [
+        {"name": "dispatch-deps:old", "derived": True, "created": 50},
+        {"name": "dispatch-deps:old2", "derived": True, "created": 60},
+        {"name": "dispatch-deps:keep", "derived": True, "created": 99},
+    ]}
+    assert agent.prune_derived_images(1000) == ["dispatch-deps:old", "dispatch-deps:old2"]
+    assert removed == ["dispatch-deps:old", "dispatch-deps:old2", "dispatch-deps:keep"]
+    assert agent._inventory is None
+
+    # _inventory is collected when missing; TTL-pruned images are removed.
+    agent._inventory = None
+    assert agent.prune_derived_images(1000) == ["dispatch-deps:old"]
+    # command exceptions are tolerated
+    failing = agent_mod.Agent(
+        "worker-c", "http://srv", "tok", cache_root=str(tmp_path / "cache"),
+        workspace_root=str(tmp_path / "ws"),
+        command_runner=lambda cmd, timeout=None, env=None: (_ for _ in ()).throw(OSError("rmi")),
+        deps_ttl_s=0, deps_max=0)
+    failing._inventory = {"images": [
+        {"name": "dispatch-deps:x", "derived": True, "created": 1}]}
+    assert failing.prune_derived_images(10) == []
+    monkeypatch_fail = agent_mod.Agent(
+        "worker-c", "http://srv", "tok", cache_root=str(tmp_path / "cache"),
+        workspace_root=str(tmp_path / "ws"), command_runner=command, deps_ttl_s=0, deps_max=0)
+    monkeypatch_fail._collect_inventory = lambda: (_ for _ in ()).throw(RuntimeError("boom"))
+    assert monkeypatch_fail.prune_derived_images(10) == []
+
+    # Housekeep only calls the pruner while idle and respects the image interval.
+    calls = []
+    idle = agent_mod.Agent(
+        "worker-c", "http://srv", "tok", cache_root=str(tmp_path / "cache"),
+        workspace_root=str(tmp_path / "ws"), ps=lambda: [], network_lister=lambda: [],
+        network_remover=lambda name: None, killer=lambda name: True,
+        image_pruner=lambda: False, deps_pruner=lambda now: calls.append(now) or ["dispatch-deps:x"])
+    idle.running = {"busy"}
+    assert idle.housekeep(now=100)["deps_pruned"] == []
+    idle.running.clear()
+    result = idle.housekeep(now=200)
+    assert result["deps_pruned"] == ["dispatch-deps:x"] and calls == [200]

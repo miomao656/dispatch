@@ -26,8 +26,14 @@
   code, pre, .mono { font-family:var(--mono); }
   a { color:var(--accent); }
   button, input { font:inherit; }
-  button:focus-visible, input:focus-visible, summary:focus-visible, pre:focus-visible {
+  select, textarea { font:inherit; }
+  button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible,
+  summary:focus-visible, pre:focus-visible, a:focus-visible {
     outline:2px solid var(--accent); outline-offset:2px;
+  }
+  .sr-only {
+    position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden;
+    clip:rect(0,0,0,0); white-space:nowrap; border:0;
   }
   .topbar {
     position:sticky; top:0; z-index:20; display:flex; align-items:center; gap:12px; flex-wrap:wrap;
@@ -47,11 +53,19 @@
   .pill.ok { color:#7ee787; border-color:rgba(63,185,80,.35); background:var(--ok-soft); }
   .pill.warn { color:#e7c46b; border-color:rgba(210,153,34,.4); background:var(--warn-soft); }
   .pill.err { color:#ffb4ae; border-color:rgba(248,81,73,.4); background:var(--err-soft); }
+  .pill.ok::before { content:"✓"; font-size:10px; }
+  .pill.warn::before { content:"!"; font-size:10px; }
+  .pill.err::before { content:"✕"; font-size:10px; }
   .token-box { display:flex; align-items:center; gap:6px; }
   input[type="password"], input[type="text"], input[type="search"], input[type="number"] {
     background:#080d13; color:var(--fg); border:1px solid var(--line); border-radius:8px;
     padding:6px 9px; min-height:32px; width:100%;
   }
+  select, textarea {
+    background:#080d13; color:var(--fg); border:1px solid var(--line); border-radius:8px;
+    padding:6px 9px; min-height:32px; width:100%;
+  }
+  textarea { resize:vertical; min-height:60px; }
   input::placeholder { color:var(--faint); }
   #tok { width:190px; }
   .btn {
@@ -119,10 +133,14 @@
   .stages.failed i.on, .stages.cancelled i.on { background:var(--err); border-color:var(--err); }
   .stages i.cur.running, .stages i.cur.local { background:var(--accent); border-color:var(--accent); animation:pulse 1.1s ease-in-out infinite; }
   .stage-label { margin-left:7px; font-size:11.5px; font-weight:600; }
+  .stage-label.done::before { content:"✓ "; }
+  .stage-label.failed::before, .stage-label.cancelled::before { content:"✕ "; }
+  .stage-label.running::before, .stage-label.ready::before { content:"▶ "; }
+  .stage-label.queued::before, .stage-label.pending_sync::before { content:"… "; }
   @keyframes pulse { 50% { opacity:.35; } }
   @media (prefers-reduced-motion: reduce) {
     .stages i.cur.running, .stages i.cur.local { animation:none; }
-    .stat, .btn { transition:none; }
+    .stat, .btn, #notice { transition:none; }
   }
   .done { color:var(--ok); } .failed, .cancelled { color:var(--err); }
   .running, .ready { color:var(--accent); } .queued, .pending_sync, .local { color:var(--warn); }
@@ -135,7 +153,15 @@
   .actions .btn + .btn { margin-left:4px; }
   .host-actions { display:flex; flex-wrap:wrap; gap:4px; }
   .host-actions .btn + .btn { margin-left:0; }
+  .host-inventory { margin-top:4px; color:var(--muted); font-size:11.5px; white-space:normal; }
+  .host-inventory .warn { color:#e7c46b; }
   .empty { text-align:center; padding:30px 12px; color:var(--muted); white-space:normal; line-height:1.8; }
+  .failure-note { margin-top:3px; color:#ffb4ae; font-size:11px; white-space:normal; max-width:230px; }
+  .diagnosis {
+    margin-bottom:10px; padding:9px 11px; border-radius:8px; border:1px solid rgba(248,81,73,.4);
+    background:var(--err-soft); color:#ffd9d5; font-size:12.5px; line-height:1.55;
+  }
+  .diagnosis[hidden] { display:none; }
   .lower { display:grid; grid-template-columns:minmax(0, 1.08fr) minmax(0, .92fr); gap:16px; align-items:start; }
   .host-name { font-weight:600; }
   .host-meta { margin-top:2px; }
@@ -143,7 +169,21 @@
   details.subpanel summary { cursor:pointer; color:var(--fg); font-weight:600; font-size:13px; }
   details.subpanel summary:hover { color:var(--accent); }
   .form-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(140px, 1fr)); gap:10px; margin-top:12px; }
+  .form-grid.two { grid-template-columns:repeat(auto-fit, minmax(240px, 1fr)); }
   .field { display:flex; flex-direction:column; gap:4px; color:var(--muted); font-size:11.5px; }
+  .field.inline { flex-direction:row; align-items:center; gap:6px; }
+  .field.inline select { width:auto; max-width:260px; }
+  .preview {
+    margin-top:10px; padding:9px 11px; border-radius:8px; border:1px solid var(--line-soft);
+    background:var(--panel-2); color:var(--muted); font-size:12px; line-height:1.6; white-space:normal;
+  }
+  .preview strong { color:var(--fg); }
+  .preview .warn { color:#e7c46b; }
+  .shortcut-list { margin:6px 0 0; padding-left:18px; color:var(--muted); font-size:12px; line-height:1.9; }
+  kbd {
+    font-family:var(--mono); font-size:11px; padding:1px 5px; border-radius:4px;
+    border:1px solid var(--line); background:var(--panel-2); color:var(--fg);
+  }
   .form-actions { display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-top:10px; }
   #token { color:#b7f0c0; white-space:pre-wrap; margin-top:10px; font-family:var(--mono); font-size:12px; overflow-wrap:anywhere; }
   pre#log {
@@ -160,6 +200,19 @@
   #notice.show { opacity:1; transform:none; }
   #notice.ok { border-color:rgba(63,185,80,.45); color:#b7f0c0; }
   #notice.err { border-color:rgba(248,81,73,.5); color:#ffb9b3; }
+  body.high-contrast {
+    --line:#66788f; --line-soft:#43546a; --muted:#d2dbe6; --faint:#b6c3d2;
+    --panel:#0e1620; --panel-2:#0a1119; --ok:#6ee06e; --warn:#f5c84c; --err:#ff8f88;
+    --accent:#8cc8ff;
+  }
+  body.high-contrast .panel, body.high-contrast .stat { border-width:2px; }
+  body.high-contrast .btn { border-color:#66788f; }
+  @media (pointer: coarse) {
+    .btn, .btn.small { min-height:44px; padding:8px 12px; }
+    input[type="password"], input[type="text"], input[type="search"], input[type="number"],
+    select, textarea { min-height:44px; }
+    .actions .btn + .btn { margin-left:6px; }
+  }
   @media (max-width: 1100px) {
     .stats { grid-template-columns:repeat(3, minmax(0, 1fr)); }
     .lower { grid-template-columns:1fr; }
@@ -206,9 +259,14 @@
     <input id="tok" type="password" placeholder="Client token" aria-label="Client token" autocomplete="off" spellcheck="false">
     <button class="btn small" id="tokToggle" type="button" aria-label="Show token" aria-pressed="false">Show</button>
   </div>
+  <button class="btn small" id="notifyToggle" type="button" aria-pressed="false"
+          title="Browser notification when a job finishes">Notify</button>
+  <button class="btn small" id="contrastToggle" type="button" aria-pressed="false"
+          title="Toggle high-contrast colours">High contrast</button>
   <button class="btn primary" id="refreshNow" type="button">Refresh</button>
 </header>
 <main>
+  <div id="liveStatus" class="sr-only" role="status" aria-live="polite"></div>
   <section class="panel log-panel" aria-labelledby="logTitle">
     <div class="panel-head">
       <div>
@@ -220,7 +278,8 @@
         <button class="btn small" id="clearLog" type="button">Clear</button>
       </div>
     </div>
-    <pre id="log" tabindex="0" aria-live="polite">Select a job and choose “Logs” to inspect its output.</pre>
+    <div id="logDiagnosis" class="diagnosis" role="status" hidden></div>
+    <pre id="log" tabindex="0" aria-label="Selected job log">Select a job and choose “Logs” to inspect its output.</pre>
   </section>
 
   <section class="stats" aria-label="Queue overview">
@@ -239,6 +298,41 @@
     <button type="button" class="stat" data-filter="cancelled" aria-pressed="false">
       <span class="stat-label"><i class="dot"></i>Cancelled</span><b id="stat-cancelled">0</b>
     </button>
+  </section>
+
+  <section class="panel" id="newJobPanel" aria-labelledby="newJobTitle">
+    <div class="panel-head">
+      <div>
+        <h2 id="newJobTitle">New job</h2>
+        <p class="hint">Submit from a checkout on a sync host (run <code>dispatch sync-agent</code> there), or load fields from a recent job.</p>
+      </div>
+      <div class="toolbar">
+        <label class="field inline">Load from job
+          <select id="newJobTemplate" aria-label="Load fields from a recent job">
+            <option value="">Choose a job…</option>
+          </select>
+        </label>
+      </div>
+    </div>
+    <div class="form-grid">
+      <label class="field">Repo name<input id="njRepo" placeholder="my-app" autocomplete="off"></label>
+      <label class="field">Repo path on sync host<input id="njRepoPath" placeholder="/path/to/checkout" autocomplete="off"></label>
+      <label class="field">Image<input id="njImage" placeholder="dispatch-android-sdk:37" autocomplete="off"></label>
+      <label class="field">Working directory<input id="njWorkdir" placeholder="androidApp (optional)" autocomplete="off"></label>
+      <label class="field">Needs<input id="njNeeds" value="linux" placeholder="linux"></label>
+      <label class="field">Timeout (s)<input id="njTimeout" type="number" min="1" value="1800"></label>
+    </div>
+    <label class="field" style="margin-top:10px">Command<textarea id="njCommand" rows="2" placeholder="./gradlew test --console=plain"></textarea></label>
+    <div class="form-grid two">
+      <label class="field">Install commands (one per line)<textarea id="njInstall" rows="3" placeholder="optional: sdkmanager --install 'platforms;android-37.1'"></textarea></label>
+      <label class="field">Environment (KEY=VALUE per line)<textarea id="njEnv" rows="3" placeholder="optional: ANDROID_HOME=/opt/android-sdk-linux"></textarea></label>
+    </div>
+    <div id="njPreview" class="preview" role="status" aria-live="polite">Fill in a repo path, image and command to preview the job.</div>
+    <div class="form-actions">
+      <button class="btn primary" id="njSubmit" type="button">Submit job</button>
+      <button class="btn" id="njClear" type="button">Clear</button>
+      <span class="hint" id="njStatus"></span>
+    </div>
   </section>
 
   <section class="panel" aria-labelledby="jobsTitle">
@@ -263,6 +357,15 @@
         <th scope="col">exit</th><th scope="col">cache</th><th scope="col">actions</th>
       </tr></thead><tbody id="jobs"><tr><td colspan="10" class="empty">Loading jobs…</td></tr></tbody></table>
     </div>
+    <details class="subpanel" id="shortcuts">
+      <summary>Keyboard shortcuts</summary>
+      <ul class="shortcut-list">
+        <li><kbd>/</kbd> focus job search</li>
+        <li><kbd>r</kbd> refresh now</li>
+        <li><kbd>?</kbd> toggle this shortcut list</li>
+        <li><kbd>Esc</kbd> clear search, or clear the selected log</li>
+      </ul>
+    </details>
   </section>
 
   <section class="panel" aria-labelledby="hostsTitle">
@@ -306,6 +409,14 @@ function authHeaders(extra) {
 }
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]));
 const OS_LABELS = { macos: "macOS", linux: "Linux", windows: "Windows" };
+const TERMINAL_STATES = new Set(["done", "failed", "cancelled"]);
+function fmtStorageMb(mb) {
+  const value = Number(mb);
+  if (!Number.isFinite(value) || value < 0) return "—";
+  if (value >= 1024) return (value / 1024).toFixed(1) + " GB";
+  if (value >= 1) return Math.round(value) + " MB";
+  return Math.round(value * 1024) + " KB";
+}
 function localLabel(job) {
   const raw = String(job.client_platform || "");
   const key = raw.toLowerCase();
@@ -437,6 +548,14 @@ let authWarned = false;
 let networkWarned = false;
 let editingHost = null;
 let logRequestId = 0;
+let previousJobStates = null;
+let firstRefreshDone = false;
+let templateSignature = "";
+const unseenTerminal = new Set();
+let notifyEnabled = false;
+try { notifyEnabled = localStorage.getItem("dispatch_notify") === "1"; } catch (_) {}
+let highContrast = false;
+try { highContrast = localStorage.getItem("dispatch_contrast") === "1"; } catch (_) {}
 const GROUPS = {
   all: null,
   active: new Set(["queued", "pending_sync", "ready", "running", "local"]),
@@ -448,6 +567,145 @@ const JOB_STATES = {
   queued: "queued", pending_sync: "syncing", ready: "ready", running: "running",
   local: "local", done: "passed", failed: "failed", cancelled: "cancelled",
 };
+
+function announce(text) {
+  const node = el("liveStatus");
+  if (!node) return;
+  node.textContent = "";
+  node.textContent = text;
+}
+
+function updateTitle() {
+  if (!document) return;
+  const count = unseenTerminal.size;
+  document.title = count ? `(${count}) dispatch` : "dispatch";
+}
+
+function notifySupported() {
+  return typeof Notification !== "undefined";
+}
+
+function notifyJob(job) {
+  if (!notifyEnabled || !notifySupported() || Notification.permission !== "granted") return;
+  try {
+    const parts = ["job " + job.id, "exit " + (job.exit_code ?? "—"), job.host || "local"];
+    if (job.failure && job.failure.summary) parts.push(job.failure.summary);
+    new Notification("dispatch · " + (job.repo || job.id) + " " + job.state,
+                     { body: parts.join(" · "), tag: job.id });
+  } catch (_) {}
+}
+
+function updateNotifyButton() {
+  const button = el("notifyToggle");
+  const on = notifyEnabled && notifySupported() && Notification.permission === "granted";
+  button.textContent = on ? "Notify on" : "Notify";
+  button.setAttribute("aria-pressed", on ? "true" : "false");
+  button.setAttribute("aria-label", on
+    ? "Browser notifications enabled; click to disable"
+    : "Enable browser notifications for finished jobs");
+}
+
+function toggleNotifications() {
+  if (!notifySupported()) {
+    showToast("Browser notifications are not available in this browser.", "err");
+    return;
+  }
+  const enable = !notifyEnabled;
+  const finish = () => {
+    notifyEnabled = enable && Notification.permission === "granted";
+    try { localStorage.setItem("dispatch_notify", notifyEnabled ? "1" : "0"); } catch (_) {}
+    updateNotifyButton();
+    if (enable && !notifyEnabled) showToast("Notification permission was not granted.", "err");
+  };
+  if (enable && Notification.permission !== "granted") {
+    try {
+      const result = Notification.requestPermission();
+      if (result && typeof result.then === "function") result.then(finish).catch(finish);
+      else finish();
+    } catch (_) { finish(); }
+  } else {
+    finish();
+  }
+}
+
+function applyContrast() {
+  if (document && document.body) document.body.className = highContrast ? "high-contrast" : "";
+  const button = el("contrastToggle");
+  button.textContent = highContrast ? "Normal contrast" : "High contrast";
+  button.setAttribute("aria-pressed", highContrast ? "true" : "false");
+}
+
+function jobIdFromHash() {
+  if (typeof location === "undefined" || !location.hash) return null;
+  const match = /^#job\/(.+)$/.exec(location.hash);
+  if (!match) return null;
+  try { return decodeURIComponent(match[1]); } catch (_) { return match[1]; }
+}
+
+function setJobHash(id) {
+  try {
+    if (typeof history === "undefined" || !history.replaceState || typeof location === "undefined") return;
+    history.replaceState(null, "", id ? "#job/" + encodeURIComponent(id)
+                                       : location.pathname + location.search);
+  } catch (_) {}
+}
+
+function handleJobTransitions() {
+  const next = {};
+  for (const job of allJobs) next[job.id] = job.state;
+  if (!firstRefreshDone) {
+    previousJobStates = next;
+    firstRefreshDone = true;
+    return;
+  }
+  const transitions = [];
+  for (const job of allJobs) {
+    const previous = previousJobStates ? previousJobStates[job.id] : undefined;
+    const terminal = TERMINAL_STATES.has(job.state);
+    if (terminal && (previous === undefined || !TERMINAL_STATES.has(previous))) {
+      transitions.push(job);
+      unseenTerminal.add(job.id);
+    } else if (!terminal) {
+      unseenTerminal.delete(job.id);
+    }
+  }
+  for (const job of transitions) {
+    let description = `job ${job.id} ${job.repo || ""} ${job.state}`.trim();
+    if (job.failure && job.failure.summary) description += ": " + job.failure.summary;
+    announce(description);
+    notifyJob(job);
+  }
+  previousJobStates = next;
+  updateTitle();
+}
+
+function isTypingTarget(target) {
+  const tag = String((target && target.tagName) || "").toUpperCase();
+  return ["INPUT", "TEXTAREA", "SELECT"].includes(tag) || Boolean(target && target.isContentEditable);
+}
+
+function onGlobalKeydown(event) {
+  if (event.key === "Escape") {
+    if (el("search").value) {
+      el("search").value = "";
+      searchQuery = "";
+      renderJobs();
+    } else if (selectedJob) {
+      clearLog();
+    }
+    return;
+  }
+  if (isTypingTarget(event.target) || event.ctrlKey || event.metaKey || event.altKey) return;
+  if (event.key === "/") {
+    event.preventDefault();
+    el("search").focus();
+  } else if (event.key === "r" || event.key === "R") {
+    refresh(true);
+  } else if (event.key === "?") {
+    const panel = el("shortcuts");
+    if (panel) panel.open = !panel.open;
+  }
+}
 
 function matchesFilter(job) {
   const group = GROUPS[stateFilter];
@@ -493,18 +751,25 @@ function renderJobs() {
   if (!filtered.length) {
     const message = total
       ? 'No jobs match your search or filter.'
-      : 'No jobs yet.<br><span class="muted">Submit one with <code>dispatch run</code> or the MCP <code>submit</code> tool.</span>';
+      : 'No jobs yet.<br><span class="muted">Use the <strong>New job</strong> form above, or run <code>dispatch validate --repo .</code> / the MCP <code>validate</code> tool.</span>';
     const clear = total ? ' <button type="button" class="btn small" onclick="clearFilters()">Clear filters</button>' : "";
     el("jobs").innerHTML = `<tr><td colspan="10" class="empty">${message}${clear}</td></tr>`;
     return;
   }
   el("jobs").innerHTML = filtered.slice(0, 40).map((j) => {
     const terminal = ["done", "failed", "cancelled"].includes(j.state);
+    const failure = j.failure && (j.failure.summary || j.failure.hint) ? j.failure : null;
+    const failureNote = failure
+      ? `<div class="failure-note" title="${esc(failure.hint || "")}">${esc(failure.summary || failure.kind || "failed")}</div>` : "";
+    const queueNote = !terminal && j.state === "queued" && j.queue_reason
+      ? `<div class="failure-note" style="color:var(--muted)" title="${esc(j.queue_reason)}">${esc(j.queue_reason)}</div>` : "";
     const button = terminal
       ? `<button type="button" class="btn small" data-job-action="retry" data-job="${esc(j.id)}">Retry</button>`
       : j.state === "local"
         ? '<span class="muted" title="runs on the requester">local</span>'
         : `<button type="button" class="btn small" data-job-action="cancel" data-job="${esc(j.id)}">Cancel</button>`;
+    const fixButton = terminal && failure && Array.isArray(failure.install) && failure.install.length
+      ? ` <button type="button" class="btn small" data-job-action="retry-fix" data-job="${esc(j.id)}" title="${esc(failure.hint || "Retry with the suggested fix")}">Retry with fix</button>` : "";
     const ts = j.test_summary;
     const failures = ts ? (Number(ts.failures) || 0) + (Number(ts.errors) || 0) : 0;
     const tests = ts
@@ -522,12 +787,12 @@ function renderJobs() {
     return `<tr class="${j.id === selectedJob ? "selected" : ""}">
       <td><button type="button" class="linkbtn" title="Copy job ID ${esc(j.id)}" data-job-action="copy-id" data-job="${esc(j.id)}">${esc(j.id)}</button></td>
       <td class="repo-cell" title="${esc(j.repo_path || j.repo)}">${esc(j.repo)}</td>
-      <td class="progress-cell">${progressHtml(j)}</td><td>${host}</td>
+      <td class="progress-cell">${progressHtml(j)}${queueNote}${failureNote}</td><td>${host}</td>
       <td title="${esc(fullTime(j.created))}">${esc(fmtTime(j.created))}</td>
       <td title="${terminal ? "Run duration for finished jobs" : "Time since created (live)"}">${esc(fmtElapsed(j.elapsed))}</td>
       ${tests}<td>${esc(j.exit_code ?? "—")}</td>
       <td>${j.cache_hit ? '<span class="badge hit">hit</span>' : '<span class="muted">—</span>'}</td>
-      <td class="actions"><button type="button" class="btn small" data-job-action="logs" data-job="${esc(j.id)}">Logs</button> ${button}${artifact}</td></tr>`;
+      <td class="actions"><button type="button" class="btn small" data-job-action="logs" data-job="${esc(j.id)}">Logs</button> ${button}${fixButton}${artifact}</td></tr>`;
   }).join("");
 }
 
@@ -548,7 +813,20 @@ function renderHosts() {
     const running = allJobs.filter((j) => j.host === h.name && j.state === "running").length;
     const pending = allJobs.filter((j) => j.host === h.name && ["pending_sync", "ready"].includes(j.state)).length;
     const statusClass = h.status === "ready" ? "ok" : h.status === "draining" ? "warn" : "err";
-    return `<tr><td><span class="host-name">${esc(h.name)}</span><div class="muted small host-meta">${esc(OS_LABELS[h.os] || h.os || "unknown")} · ${esc(h.scope || "remote")} · uid ${esc(h.uid)}</div></td>
+    const features = Array.isArray(h.features) ? h.features : [];
+    const installLabel = h.backend === "docker"
+      ? (features.includes("install") ? "install ✓" : '<span class="warn">install ✗</span>') : "native";
+    const inventoryParts = [`agent ${esc(h.agent_version || "unknown")}`, installLabel];
+    if (h.disk_free_mb !== null && h.disk_free_mb !== undefined) inventoryParts.push("disk " + esc(fmtStorageMb(h.disk_free_mb)));
+    if (h.cache_used_mb !== null && h.cache_used_mb !== undefined) inventoryParts.push("cache " + esc(fmtStorageMb(h.cache_used_mb)));
+    const hostImages = Array.isArray(h.images) ? h.images : [];
+    const derived = hostImages.filter((image) => image && image.derived);
+    const derivedSize = derived.reduce((total, image) => total + (Number(image.size_mb) || 0), 0);
+    const derivedWarning = derived.length > 2 || derivedSize > 8192;
+    const derivedNote = derived.length
+      ? `<div class="host-inventory${derivedWarning ? " warn" : ""}">${derivedWarning ? "⚠ " : ""}derived images: ${derived.length} · ${esc(fmtStorageMb(derivedSize))}</div>` : "";
+    const inventoryNote = `<div class="host-inventory">${inventoryParts.join(" · ")}</div>${derivedNote}`;
+    return `<tr><td><span class="host-name">${esc(h.name)}</span><div class="muted small host-meta">${esc(OS_LABELS[h.os] || h.os || "unknown")} · ${esc(h.scope || "remote")} · uid ${esc(h.uid)}</div>${inventoryNote}</td>
       <td title="${esc(h.ssh_host || "")}">${esc(h.ssh_host || "—")}</td>
       <td>${esc((h.labels || []).join(", "))}</td>
       <td title="running jobs / slots, plus jobs syncing or ready for this worker"><b>${running}</b><span class="muted"> / ${esc(h.slots)}</span>${pending ? `<div class="muted small">+${pending} waiting</div>` : ""}</td>
@@ -563,6 +841,178 @@ function renderHosts() {
   }
 }
 
+function parseLines(value) {
+  return String(value || "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+}
+
+function shellQuote(value) {
+  return "'" + String(value).replace(/'/g, "'\\''") + "'";
+}
+
+function renderJobTemplates() {
+  const select = el("newJobTemplate");
+  const recent = allJobs.slice(0, 30);
+  const signature = recent.map((job) => job.id + ":" + job.repo + ":" + job.state).join("|");
+  if (signature === templateSignature) return;
+  templateSignature = signature;
+  const current = select.value;
+  select.innerHTML = '<option value="">Choose a job…</option>' + recent.map((job) =>
+    `<option value="${esc(job.id)}">${esc(job.id)} · ${esc(job.repo)} · ${esc(JOB_STATES[job.state] || job.state)}</option>`).join("");
+  if (current) select.value = current;
+}
+
+function fillNewJobFromTemplate(id) {
+  const job = allJobs.find((item) => item.id === id);
+  if (!job) return;
+  el("njRepo").value = job.repo || "";
+  el("njRepoPath").value = job.repo_path || "";
+  el("njImage").value = job.image || "";
+  el("njWorkdir").value = "";
+  el("njNeeds").value = (Array.isArray(job.needs) ? job.needs : ["linux"]).join(",");
+  el("njTimeout").value = 1800;
+  let command = "";
+  if (Array.isArray(job.cmd)) {
+    command = (job.cmd.length === 3 && job.cmd[0] === "sh" && job.cmd[1] === "-c")
+      ? job.cmd[2] : job.cmd.join(" ");
+  }
+  el("njCommand").value = command;
+  el("njInstall").value = (Array.isArray(job.install) ? job.install : []).join("\n");
+  el("njEnv").value = "";
+  el("njStatus").textContent = "Loaded fields from " + job.id + " (env values are not returned by the API).";
+  updateNewJobPreview();
+}
+
+function newJobFromForm() {
+  const repo = el("njRepo").value.trim();
+  const repoPath = el("njRepoPath").value.trim();
+  const image = el("njImage").value.trim();
+  const workdir = el("njWorkdir").value.trim();
+  const command = el("njCommand").value.trim();
+  const needs = el("njNeeds").value.split(",").map((item) => item.trim()).filter(Boolean);
+  const timeout = Number(el("njTimeout").value || 1800);
+  const install = parseLines(el("njInstall").value);
+  const env = {};
+  for (const line of parseLines(el("njEnv").value)) {
+    const index = line.indexOf("=");
+    if (index <= 0) return { error: "Environment lines must be KEY=VALUE: " + line };
+    env[line.slice(0, index).trim()] = line.slice(index + 1);
+  }
+  if (!repo) return { error: "Repo name is required." };
+  if (!repoPath) return { error: "Repo path is required for the sync agent." };
+  if (!image) return { error: "Image is required." };
+  if (!command) return { error: "Command is required." };
+  if (!Number.isFinite(timeout) || timeout < 1) return { error: "Timeout must be a positive number." };
+  const script = workdir ? "cd " + shellQuote(workdir) + " && " + command : command;
+  return {
+    body: {
+      repo, repo_path: repoPath, cmd: ["sh", "-c", script], image,
+      needs: needs.length ? needs : ["linux"], where: "remote",
+      timeout_s: Math.floor(timeout), caches: [], artifacts: [], env,
+      install, tree_id: "", client_platform: "dashboard",
+    },
+  };
+}
+
+function jobPreviewHtml(body) {
+  const readyHosts = hostCache.filter((host) => host.status === "ready");
+  const needs = body.needs || [];
+  const install = body.install || [];
+  const eligible = readyHosts.filter((host) =>
+    needs.every((label) => (host.labels || []).includes(label)) &&
+    (!install.length || (host.backend === "docker" && (host.features || []).includes("install"))));
+  const images = readyHosts.flatMap((host) =>
+    (host.images || []).map((image) => Object.assign({ host: host.name }, image)));
+  const base = images.find((image) =>
+    image.name === body.image ||
+    (String(body.image || "").indexOf(":") < 0 && image.name === body.image + ":latest"));
+  const parts = [];
+  parts.push(`<strong>${esc(body.repo)}</strong> · image <code>${esc(body.image)}</code> · checkout <code>${esc(body.repo_path)}</code>`);
+  parts.push(`command: <code>${esc(body.cmd && body.cmd[2] ? body.cmd[2] : (body.cmd || []).join(" "))}</code>`);
+  if (install.length) {
+    parts.push(`${install.length} install command${install.length === 1 ? "" : "s"} — the first run builds a cached <code>dispatch-deps</code> image on the worker`);
+  }
+  if (eligible.length) {
+    parts.push(`eligible worker${eligible.length === 1 ? "" : "s"}: <strong>${esc(eligible.map((host) => host.name).join(", "))}</strong>`);
+  } else {
+    parts.push(`<span class="warn">No eligible worker right now — the job will queue` +
+      (install.length ? " (install requires a Docker worker with agent 2.5.0+)" : "") + `.</span>`);
+  }
+  if (base) {
+    const cachedOn = [...new Set(images.filter((image) => image.name === base.name).map((image) => image.host))];
+    parts.push(`image cached on ${esc(cachedOn.join(", "))}`);
+  } else {
+    parts.push(`<span class="warn">image not reported on any ready worker yet</span>`);
+  }
+  parts.push(`source sync: <code>dispatch sync-agent</code> on the checkout host must be running (or use <code>dispatch validate</code>).`);
+  return parts.map((part) => `<div>${part}</div>`).join("");
+}
+
+function updateNewJobPreview() {
+  const preview = el("njPreview");
+  if (!preview) return;
+  const parsed = newJobFromForm();
+  const html = parsed.error ? `<span class="warn">${esc(parsed.error)}</span>` : jobPreviewHtml(parsed.body);
+  if (preview.innerHTML !== html) preview.innerHTML = html;
+}
+
+function clearNewJob() {
+  const values = {
+    njRepo: "", njRepoPath: "", njImage: "", njWorkdir: "", njNeeds: "linux",
+    njTimeout: "1800", njCommand: "", njInstall: "", njEnv: "",
+  };
+  for (const [id, value] of Object.entries(values)) el(id).value = value;
+  el("njStatus").textContent = "";
+  el("newJobTemplate").value = "";
+  updateNewJobPreview();
+}
+
+async function submitNewJob() {
+  const parsed = newJobFromForm();
+  if (parsed.error) {
+    el("njStatus").textContent = parsed.error;
+    showToast(parsed.error, "err");
+    updateNewJobPreview();
+    return;
+  }
+  const out = await api("POST", "/v1/jobs", parsed.body);
+  if (out.status === 202 && out.body && out.body.id) {
+    el("njStatus").textContent = "Submitted " + out.body.id + " — dispatch sync-agent will upload the checkout, then the worker starts.";
+    showToast("Job " + out.body.id + " submitted.", "ok");
+    refresh(true);
+    showLogs(out.body.id);
+  } else {
+    const message = (out.body && out.body.error) || ("HTTP " + out.status);
+    el("njStatus").textContent = "Submit failed: " + message;
+    showToast("Submit failed: " + message, "err");
+  }
+}
+
+async function retryJob(id, install) {
+  const enhance = Array.isArray(install) && install.length > 0;
+  const out = await api("POST", "/v1/jobs/" + encodeURIComponent(id) + "/retry",
+                        enhance ? { install } : {});
+  if (out.status === 200) {
+    showToast(enhance ? "Retry with fix requested." : "Retry requested.", "ok");
+  } else {
+    showToast("Retry failed (HTTP " + out.status + "): " + ((out.body && out.body.error) || ""), "err");
+  }
+  refresh(true);
+}
+
+function renderDiagnosis(job) {
+  const box = el("logDiagnosis");
+  const failure = job && job.failure;
+  if (!failure || (!failure.summary && !failure.hint)) {
+    box.hidden = true;
+    box.innerHTML = "";
+    return;
+  }
+  const fix = Array.isArray(failure.install) && failure.install.length
+    ? ` <button type="button" class="btn small" data-diagnosis-action="retry-fix" data-job="${esc(job.id)}">Retry with fix</button>` : "";
+  box.hidden = false;
+  box.innerHTML = `<strong>${esc(failure.kind || "failure")}: ${esc(failure.summary || "")}</strong>${failure.hint ? " — " + esc(failure.hint) : ""}${fix}`;
+}
+
 function renderLog(job) {
   const log = el("log");
   const meta = `job ${job.id} · ${job.state} · exit ${job.exit_code ?? "—"} · host ${job.host || "—"} · cache ${job.cache_hit ? "hit" : "no"} · run ${fmtElapsed(job.duration ?? job.elapsed)}`;
@@ -574,10 +1024,12 @@ function renderLog(job) {
   }
   el("logJob").textContent = "· " + job.id + " · " + job.state;
   el("copyLog").disabled = false;
+  renderDiagnosis(job);
 }
 
 async function showLogs(id) {
   selectedJob = id;
+  setJobHash(id);
   const requestId = ++logRequestId;
   el("logJob").textContent = "· " + id;
   el("log").textContent = "Loading logs for " + id + "…";
@@ -603,10 +1055,12 @@ async function showLogs(id) {
 
 function clearLog() {
   selectedJob = null;
+  setJobHash(null);
   logRequestId += 1;
   el("logJob").textContent = "";
   el("log").textContent = "Select a job and choose “Logs” to inspect its output.";
   el("copyLog").disabled = true;
+  renderDiagnosis(null);
   renderJobs();
 }
 
@@ -785,6 +1239,9 @@ async function refresh(force) {
     renderStats();
     renderHosts();
     renderJobs();
+    renderJobTemplates();
+    handleJobTransitions();
+    updateNewJobPreview();
     if (selectedJob) await refreshSelectedLog();
   } catch (err) {
     setConnection("err", "Manager unreachable");
@@ -833,7 +1290,10 @@ el("jobs").addEventListener("click", (event) => {
   const action = button.dataset.jobAction;
   if (action === "logs") showLogs(id);
   else if (action === "retry") {
-    act("POST", "/v1/jobs/" + encodeURIComponent(id) + "/retry", "Retry requested");
+    retryJob(id, []);
+  } else if (action === "retry-fix") {
+    const job = allJobs.find((item) => item.id === id);
+    retryJob(id, job && job.failure ? (job.failure.install || []) : []);
   } else if (action === "cancel") {
     act("DELETE", "/v1/jobs/" + encodeURIComponent(id), "Cancel requested");
   } else if (action === "artifact") downloadArtifact(id);
@@ -843,9 +1303,45 @@ el("hadd").onclick = saveHost;
 el("hcancel").onclick = resetHostForm;
 el("copyLog").onclick = () => copyText(el("log").textContent, "Log copied");
 el("clearLog").onclick = clearLog;
+el("notifyToggle").onclick = toggleNotifications;
+updateNotifyButton();
+el("contrastToggle").onclick = () => {
+  highContrast = !highContrast;
+  try { localStorage.setItem("dispatch_contrast", highContrast ? "1" : "0"); } catch (_) {}
+  applyContrast();
+};
+applyContrast();
+el("newJobTemplate").onchange = (event) => fillNewJobFromTemplate(event.target.value);
+for (const id of ["njRepo", "njRepoPath", "njImage", "njWorkdir", "njNeeds", "njTimeout",
+                  "njCommand", "njInstall", "njEnv"]) {
+  el(id).addEventListener("input", updateNewJobPreview);
+}
+el("njSubmit").onclick = submitNewJob;
+el("njClear").onclick = clearNewJob;
+el("logDiagnosis").addEventListener("click", (event) => {
+  const button = event.target && event.target.closest ? event.target.closest("[data-diagnosis-action]") : null;
+  if (!button) return;
+  const job = allJobs.find((item) => item.id === button.dataset.job);
+  retryJob(button.dataset.job, job && job.failure ? (job.failure.install || []) : []);
+});
+document.addEventListener("keydown", onGlobalKeydown);
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("hashchange", () => {
+    const id = jobIdFromHash();
+    if (id) showLogs(id);
+    else if (selectedJob) clearLog();
+  });
+}
 renderSortArrows();
-refresh(true);
-document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
+const initialJob = jobIdFromHash();
+refresh(true).then(() => { if (initialJob) showLogs(initialJob); });
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) {
+    unseenTerminal.clear();
+    updateTitle();
+    refresh();
+  }
+});
 setInterval(() => refresh(), 2000);
 </script>
 </body>

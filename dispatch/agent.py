@@ -15,10 +15,10 @@ Cleanup contract (best practice for build runners):
   hold a cache mount), and dangling (untagged) images are pruned at most once
   per `image_prune_interval` (tagged pre-pull images are never removed).
 """
-import hashlib
 import inspect
 import json
 import os
+import re
 import signal
 import shutil
 import subprocess
@@ -27,10 +27,12 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+from datetime import datetime
 
+from . import __version__
 from .artifacts import MAX_ARTIFACT_BYTES, collect_artifacts
 from .runner import shell_command
-from .profile import clean_env, clean_install, clean_services
+from .profile import clean_env, clean_install, clean_services, install_image_tag
 
 
 class _JobCancelled(Exception):
@@ -290,9 +292,6 @@ def docker_cmd(lease, uid, cache_root, network=None):
     return cmd
 
 
-INSTALL_IMAGE_PREFIX = "dispatch-deps:"
-
-
 def install_dockerfile(image, install, env=None):
     """Render the Dockerfile that bakes root install commands into a derived image."""
     if (not isinstance(image, str) or not image or image.startswith("-")
@@ -319,12 +318,76 @@ def install_build_cmd(tag, dockerfile, context, env=None):
     return cmd
 
 
-def install_image_tag(image_id, install, env=None):
-    """Content tag for a base image id, root install commands, and their environment."""
-    payload = json.dumps({"image": image_id, "install": list(install),
-                          "env": clean_env(env or {})},
-                         sort_keys=True, separators=(",", ":"))
-    return INSTALL_IMAGE_PREFIX + hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+_IMAGE_SIZE_RE = re.compile(r"^\s*([0-9.]+)\s*([kKMGTP]?B)\s*$")
+_SIZE_MB = {"B": 1.0 / (1024 * 1024), "kB": 1000.0 / (1024 * 1024), "KB": 1000.0 / (1024 * 1024),
+            "MB": 1.0, "GB": 1024.0, "TB": 1024.0 * 1024, "PB": 1024.0 * 1024 * 1024}
+
+
+def parse_image_size_mb(text):
+    """Approximate Docker's human image size string as MiB."""
+    match = _IMAGE_SIZE_RE.match(text or "")
+    if not match:
+        return 0
+    try:
+        value = float(match.group(1))
+    except ValueError:
+        return 0
+    return int(round(value * _SIZE_MB.get(match.group(2), 0.0)))
+
+
+def parse_image_created(text):
+    """Parse Docker's `CreatedAt` format (e.g. '2026-12-31 18:46:05 +0000 UTC')."""
+    value = (text or "").strip()
+    if value.endswith(" UTC"):
+        value = value[:-4]
+    for fmt in ("%Y-%m-%d %H:%M:%S %z", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return int(datetime.strptime(value, fmt).timestamp())
+        except ValueError:
+            continue
+    return 0
+
+
+def parse_docker_images(stdout):
+    """Parse `docker images --format '{{.Repository}}:{{.Tag}}|{{.ID}}|{{.Size}}|{{.CreatedAt}}'`."""
+    images = []
+    for line in (stdout or "").splitlines():
+        parts = [part.strip() for part in line.strip().split("|")]
+        if len(parts) != 4 or not parts[0] or not parts[1]:
+            continue
+        name, image_id, size, created = parts
+        if name == "<none>:<none>" or name.startswith("<none>"):
+            continue
+        images.append({
+            "name": name,
+            "id": image_id,
+            "size_mb": parse_image_size_mb(size),
+            "created": parse_image_created(created),
+            "derived": name.startswith("dispatch-deps:"),
+        })
+    return images
+
+
+def select_derived_prune(entries, ttl_s, max_count, now):
+    """Return derived image names to remove: TTL-expired, then oldest over max_count."""
+    derived = [entry for entry in entries or []
+               if isinstance(entry, dict) and entry.get("derived") and entry.get("name")]
+    def stamp(entry):
+        return entry.get("last_used") or entry.get("created") or 0
+
+    derived.sort(key=lambda entry: (stamp(entry), entry.get("name") or ""))
+    expired = []
+    kept = []
+    for entry in derived:
+        used = stamp(entry)
+        if ttl_s and ttl_s > 0 and used and used < now - ttl_s:
+            expired.append(entry)
+        else:
+            kept.append(entry)
+    overflow = []
+    while max_count is not None and max_count >= 0 and len(kept) > max_count:
+        overflow.append(kept.pop(0))
+    return [entry["name"] for entry in expired + overflow]
 
 
 def service_cmd(lease, service, network):
@@ -547,7 +610,9 @@ class Agent:
                  image_prune_interval=3600, sleep=time.sleep, backend="docker",
                  command_runner=None, network_lister=None, network_remover=None,
                  service_ready_timeout=60, clock=time.time, service_health_interval=5.0,
-                 service_health_failures=2, service_health_wait=None):
+                 service_health_failures=2, service_health_wait=None,
+                 deps_ttl_s=14 * 86400, deps_max=4, inventory_interval=30.0,
+                 deps_pruner=None):
         if backend not in ("docker", "native"):
             raise ValueError("backend must be docker or native")
         self.name = name
@@ -583,6 +648,14 @@ class Agent:
         if self.service_health_failures < 1:
             raise ValueError("service_health_failures must be at least 1")
         self.service_health_wait = service_health_wait
+        self.deps_ttl_s = float(deps_ttl_s)
+        self.deps_max = int(deps_max)
+        self.inventory_interval = float(inventory_interval)
+        self.deps_pruner = deps_pruner
+        self._inventory = None
+        self._inventory_at = None
+        self._usage_path = os.path.join(cache_root, ".dispatch-deps-used.json")
+        self._image_usage = None
         self.running = set()
         self._generations = {}
         self._lock = threading.RLock()
@@ -832,6 +905,7 @@ class Agent:
         cached = self._setup_command(
             ["docker", "image", "inspect", "--format={{.Id}}", tag], deadline)
         if getattr(cached, "returncode", 0) == 0 and (getattr(cached, "stdout", "") or "").strip():
+            self._mark_image_used(tag)
             return tag
         runner_kwargs = {}
         if env:
@@ -861,6 +935,7 @@ class Agent:
                 raise RuntimeError("dependency install failed with exit %s" % code)
         finally:
             shutil.rmtree(context, ignore_errors=True)
+        self._mark_image_used(tag)
         return tag
 
     def _service_probe(self, service, container):
@@ -1037,11 +1112,21 @@ class Agent:
     def heartbeat_once(self):
         with self._lock:
             running = sorted(self.running)
+        now = self.clock()
+        if (self._inventory is None or self._inventory_at is None
+                or now - self._inventory_at >= self.inventory_interval):
+            try:
+                self._inventory = self._collect_inventory()
+            except Exception:
+                self._inventory = {"agent_version": __version__,
+                                   "features": self._features(), "images": []}
+            self._inventory_at = now
         reply = self.post("/v1/hosts/%s/heartbeat" % self.name,
                           {"running": running, "slots": self.slots,
                            "labels": self.labels,
                            "workspace_root": self.workspace_root,
-                           "backend": self.backend, "protocol": 2})
+                           "backend": self.backend, "protocol": 2,
+                           "inventory": self._inventory})
         for job_id in reply.get("cancel") or []:
             self.kill(job_id)
         lease = reply.get("lease")
@@ -1053,6 +1138,96 @@ class Agent:
                                generation=int(lease.get("generation") or 1))
                 raise
         return lease
+
+    def _features(self):
+        if self.backend == "docker":
+            return ["docker", "install", "services"]
+        return ["native"]
+
+    def _collect_inventory(self):
+        inventory = {"agent_version": __version__, "features": self._features()}
+        root = self.workspace_root if os.path.isdir(self.workspace_root) else (
+            self.cache_root if os.path.isdir(self.cache_root) else ".")
+        try:
+            inventory["disk_free_mb"] = int(shutil.disk_usage(root).free // (1024 * 1024))
+        except OSError:
+            inventory["disk_free_mb"] = None
+        try:
+            inventory["cache_used_mb"] = (int(_dir_size(self.cache_root) // (1024 * 1024))
+                                          if os.path.isdir(self.cache_root) else 0)
+        except OSError:
+            inventory["cache_used_mb"] = 0
+        images = []
+        if self.backend == "docker":
+            try:
+                result = self._command([
+                    "docker", "images", "--no-trunc",
+                    "--format",
+                    "{{.Repository}}:{{.Tag}}|{{.ID}}|{{.Size}}|{{.CreatedAt}}"], timeout=10)
+            except Exception:
+                result = None
+            if result is not None and getattr(result, "returncode", 1) == 0:
+                images = parse_docker_images(getattr(result, "stdout", "") or "")
+                usage = self._usage()
+                for image in images:
+                    if image["derived"]:
+                        image["last_used"] = int(usage.get(image["name"], 0))
+        inventory["images"] = images
+        return inventory
+
+    def _usage(self):
+        if self._image_usage is None:
+            try:
+                with open(self._usage_path, encoding="utf-8") as handle:
+                    value = json.load(handle)
+            except (OSError, ValueError):
+                value = {}
+            if not isinstance(value, dict):
+                value = {}
+            self._image_usage = {
+                str(name): number for name, number in value.items()
+                if isinstance(name, str) and isinstance(number, (int, float))
+                and not isinstance(number, bool)}
+        return self._image_usage
+
+    def _mark_image_used(self, name):
+        usage = self._usage()
+        usage[name] = self.clock()
+        try:
+            os.makedirs(self.cache_root, exist_ok=True)
+            temporary = self._usage_path + ".tmp"
+            with open(temporary, "w", encoding="utf-8") as handle:
+                json.dump(usage, handle, sort_keys=True)
+            os.replace(temporary, self._usage_path)
+        except OSError:
+            pass
+        if self._inventory and isinstance(self._inventory.get("images"), list):
+            for image in self._inventory["images"]:
+                if isinstance(image, dict) and image.get("name") == name:
+                    image["last_used"] = usage[name]
+
+    def prune_derived_images(self, now):
+        """Remove TTL/LRU-expired derived dependency images when the worker is idle."""
+        if self._inventory is None:
+            try:
+                self._inventory = self._collect_inventory()
+                self._inventory_at = self.clock()
+            except Exception:
+                return []
+        names = select_derived_prune(
+            self._inventory.get("images") or [], self.deps_ttl_s, self.deps_max, now)
+        removed = []
+        for name in names:
+            try:
+                result = self._command(["docker", "rmi", name], timeout=60)
+            except Exception:
+                continue
+            if getattr(result, "returncode", 1) == 0:
+                removed.append(name)
+        if removed:
+            self._inventory = None
+            self._inventory_at = None
+        return removed
 
     def kill(self, job_id):
         """Kill a cancelled container and release its slot."""
@@ -1351,20 +1526,23 @@ class Agent:
         if self.backend == "native":
             pruned = [] if running else prune_caches(self.cache_root, self.cache_max_mb)
             return {"swept": swept, "pruned": pruned, "containers": [],
-                    "images": False}
+                    "images": False, "deps_pruned": []}
         containers = sweep_containers(running, ps=self.ps, remove=self.killer, keep=keep)
         networks = sweep_networks(running, lister=self.network_lister,
                                   remove=self.network_remover)
         pruned = []
         images = False
+        deps_pruned = []
         if not running:
             pruned = prune_caches(self.cache_root, self.cache_max_mb)
             if (self._last_image_prune is None
                     or now - self._last_image_prune >= self.image_prune_interval):
                 images = bool(self.image_pruner())
+                if self.deps_pruner is not None:
+                    deps_pruned = self.deps_pruner(now) or []
                 self._last_image_prune = now
         return {"swept": swept, "pruned": pruned, "containers": containers,
-                "images": images, "networks": networks}
+                "images": images, "networks": networks, "deps_pruned": deps_pruned}
 
     def run_forever(self, max_heartbeats=None):
         count = 0
@@ -1400,14 +1578,18 @@ def cli_main(argv=None):  # pragma: no cover - entry point
     parser.add_argument("--workspace-ttl", type=int, default=1800)
     parser.add_argument("--backend", choices=("docker", "native"), default="docker")
     parser.add_argument("--service-health-interval", type=float, default=5.0)
+    parser.add_argument("--deps-ttl-days", type=float, default=14.0)
+    parser.add_argument("--deps-max", type=int, default=4)
     parser.add_argument("--once", type=int, default=None)
     args = parser.parse_args(argv)
-    Agent(name=args.name, server=args.server, token=args.token, slots=args.slots,
-          labels=args.labels.split(","), uid=args.uid, cache_root=args.cache_root,
-          workspace_root=args.workspace_root, heartbeat=args.heartbeat,
-          cache_max_mb=args.cache_max_mb, workspace_ttl=args.workspace_ttl,
-          backend=args.backend, service_health_interval=args.service_health_interval
-          ).run_forever(args.once)
+    agent = Agent(name=args.name, server=args.server, token=args.token, slots=args.slots,
+                  labels=args.labels.split(","), uid=args.uid, cache_root=args.cache_root,
+                  workspace_root=args.workspace_root, heartbeat=args.heartbeat,
+                  cache_max_mb=args.cache_max_mb, workspace_ttl=args.workspace_ttl,
+                  backend=args.backend, service_health_interval=args.service_health_interval,
+                  deps_ttl_s=args.deps_ttl_days * 86400, deps_max=args.deps_max)
+    agent.deps_pruner = agent.prune_derived_images
+    agent.run_forever(args.once)
     return 0
 
 

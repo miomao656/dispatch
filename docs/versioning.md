@@ -34,6 +34,11 @@ and then returns the job id to poll while sync/local work continues in `dispatch
 recipe and refreshes the docs. 2.5.0 adds the build-plan `install` field (CLI `--install`, MCP tool schemas)
 for root dependency-install commands baked once into a cached worker image via generated `docker build`;
 install jobs require a Docker worker and are part of the result-cache identity.
+2.6.0 adds failure diagnosis (`failure` blocks with kind/summary/hint/install), retry overrides (`--fix`,
+`--install`), plan-aware `run`, `validate --cmd`, `explain` advice/preflight, `prepare`, `init`, `watch`/`logs
+-f`, `dispatch images` worker inventories, `sync-agent`, `doctor --fix`, worker heartbeat inventory and
+derived-image TTL/LRU pruning, plus a dashboard New job form, Retry with fix, deep links, notifications and
+accessibility controls. Build plans accept `android_sdk` and `apt` presets (additive).
 
 ## Not part of the compatibility promise
 
@@ -60,3 +65,4 @@ minor releases add backward-compatible behavior, and major releases may change s
 | 2.3.0 | Service-aware placement/health, retry generations, `ack_cancel`, `--service`, artifact retry safety. |
 | 2.4.x | Coverage/tar sync fixes, Gradle cache default, LRU placement, friendlier dashboard, detached MCP wait helper, `doctor`/`--version`, optional Android API-37 image recipe. |
 | 2.5.x | Build-plan `install` for root dependency installation baked into a cached worker image (`dispatch-deps:<hash>`). |
+| 2.6.x | Failure hints/retry fixes, plan-aware run/preflight/prepare/init/watch/sync-agent, worker inventory/doctor checks, dashboard New job/notifications/a11y, derived-image TTL/LRU. |

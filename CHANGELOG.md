@@ -4,6 +4,41 @@ All notable user-visible changes are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and releases use
 [Semantic Versioning](https://semver.org/).
 
+## [2.6.0] — 2026-12-31
+
+### Added
+
+- Failure diagnosis: failed/cancelled jobs expose a `failure` block (`kind`, `summary`, `hint`, and optional
+  suggested `install` commands for known gaps such as a missing Android SDK platform) in the API, `dispatch
+  status`, MCP `status`/`logs`, and the dashboard log panel. `dispatch retry <id> --fix` / `--install CMD` and
+  MCP `retry(fix=true, install=[...])` append fix commands and requeue; CLI retry syncs local checkouts.
+- Plan-aware operations: `dispatch run` inherits the build plan and only overrides flags you pass;
+  `dispatch validate --cmd ...` overrides the command; `dispatch explain` adds `advice` (e.g. compileSdk
+  requirement not covered by the image) and worker `preflight` (eligibility, Docker/`install` support,
+  base image presence, computed `dispatch-deps:<hash>` and cache status); `dispatch prepare --repo` prewarms
+  derived dependency images; `dispatch init --repo` scaffolds a plan (Gradle compileSdk → image + `android_sdk`
+  preset); `android_sdk` and `apt` plan presets compile to the same install commands.
+- Worker visibility and lifecycle: heartbeat inventory carries agent version, features, disk/cache headroom
+  and Docker images (size, creation age, derived flag, last used); `dispatch hosts`/`images` expose it;
+  `dispatch doctor` flags outdated workers/missing `install` support plus stale MCP bridges with their parent
+  process and `--fix` terminates stale bridges; install jobs only lease to workers advertising `install`;
+  derived images are TTL/LRU-pruned on idle (`--deps-ttl-days`, `--deps-max`).
+- CLI: `dispatch watch <id>` and `dispatch logs -f` stream logs/state with failure hints; `dispatch sync-agent`
+  syncs `pending_sync` jobs from local checkouts (optionally `--root DIR`) so dashboard/retry jobs run;
+  `dispatch images --host` shows per-worker inventories.
+- Dashboard: **New job** form with template loading and live eligibility/image/install preview, **Retry with
+  fix**, failure hints in the log panel (the job log stays visible and refreshable), deep-linkable
+  `/#job/<id>` URLs, browser notifications + title badge, high-contrast toggle, keyboard shortcuts, keyboard
+  focus styles, non-colour status cues, screen-reader state announcements, larger touch targets and clearer
+  empty states; host cards show agent/features/disk/cache/derived-image inventory and warnings.
+- Optional hub completion webhook (`--webhook-url` / `DISPATCH_WEBHOOK_URL`) POSTing job metadata (no env/logs)
+  and dashboard/browser notifications for terminal transitions.
+
+### Changed
+
+- Docs/use cases updated for 2.6.0 (93 use cases). Derived dependency images are now auto-pruned on idle
+  rather than never pruned. Dashboard job log / events stays at the top of the page.
+
 ## [2.5.0] — 2026-12-31
 
 ### Added

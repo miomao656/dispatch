@@ -6,6 +6,7 @@ library (no runtime dependencies on Python 3.9+).  The JSON plan supports the
 same fields with schema=2.  Unknown keys and malformed values are rejected.
 """
 import copy
+import hashlib
 import json
 import os
 import re
@@ -45,7 +46,11 @@ ADAPTERS = {
     },
 }
 
-_PROFILE_KEYS = {"schema", "adapter", "image", "cmd", "cache", "setup", "install", "workdir",
+SDKMANAGER = "/opt/android-sdk-linux/cmdline-tools/latest/bin/sdkmanager"
+ANDROID_SDK_ROOT = "/opt/android-sdk-linux"
+
+_PROFILE_KEYS = {"schema", "adapter", "image", "cmd", "cache", "setup", "install",
+                 "android_sdk", "apt", "workdir",
                  "where", "timeout_s", "cpus", "memory_mb", "artifacts", "needs",
                  "host", "test_summary", "env", "services"}
 
@@ -53,6 +58,10 @@ _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _SERVICE_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
 _SERVICE_IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@-]*$")
 _SERVICE_KEYS = {"name", "image", "env", "ready"}
+_ANDROID_PACKAGE_RE = re.compile(
+    r"^(?:platforms;android-[0-9]+(?:\.[0-9]+)?|build-tools;[0-9]+(?:\.[0-9]+)*"
+    r"|platform-tools|cmdline-tools;latest)$")
+_APT_PACKAGE_RE = re.compile(r"^[a-z0-9][a-z0-9.+-]*$")
 
 
 class ProfileError(ValueError):
@@ -95,6 +104,53 @@ def clean_install(value):
                 "dispatch profile: install command exceeds 8192 characters")
         cleaned.append(item)
     return cleaned
+
+
+def android_sdk_command(packages):
+    """Compile an android_sdk preset into one sdkmanager install command."""
+    cleaned = clean_package_list(packages, "android_sdk", _ANDROID_PACKAGE_RE, 16)
+    quoted = " ".join(shlex.quote(package) for package in cleaned)
+    return "%s --sdk_root=%s --install %s" % (SDKMANAGER, ANDROID_SDK_ROOT, quoted)
+
+
+def apt_command(packages):
+    """Compile an apt preset into one non-interactive install command."""
+    cleaned = clean_package_list(packages, "apt", _APT_PACKAGE_RE, 32)
+    return ("apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y "
+            "--no-install-recommends " + " ".join(cleaned))
+
+
+INSTALL_IMAGE_PREFIX = "dispatch-deps:"
+
+
+def install_image_tag(image_id, install, env=None):
+    """Content tag for a base image id, root install commands, and their environment."""
+    payload = json.dumps({"image": image_id, "install": list(install),
+                          "env": clean_env(env or {})},
+                         sort_keys=True, separators=(",", ":"))
+    return INSTALL_IMAGE_PREFIX + hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def clean_package_list(value, key, pattern, limit):
+    if not isinstance(value, list) or len(value) > limit:
+        raise ProfileError(
+            "dispatch profile: %s must be an array of at most %d packages"
+            % (key, limit))
+    cleaned = []
+    for item in value:
+        if not isinstance(item, str) or not pattern.fullmatch(item):
+            raise ProfileError(
+                "dispatch profile: invalid %s package %r" % (key, item))
+        cleaned.append(item)
+    return cleaned
+
+
+def clean_android_sdk(value):
+    return clean_package_list(value, "android_sdk", _ANDROID_PACKAGE_RE, 16)
+
+
+def clean_apt(value):
+    return clean_package_list(value, "apt", _APT_PACKAGE_RE, 32)
 
 
 def clean_services(value):
@@ -218,6 +274,10 @@ def _check(key, value):
         return clean_env(value)
     elif key == "install":
         return clean_install(value)
+    elif key == "android_sdk":
+        return clean_android_sdk(value)
+    elif key == "apt":
+        return clean_apt(value)
     elif key == "services":
         return clean_services(value)
     elif key in ("cmd", "cache", "artifacts", "needs", "setup"):
@@ -388,8 +448,15 @@ def resolve(repo, *, cmd=None, image=None, where=None, host=None, timeout_s=None
     selected_needs = needs if needs is not None else selected.get("needs") or list(default_needs)
     selected_caches = parse_caches(selected.get("cache")) if caches is None else caches
     selected_setup = selected.get("setup", [])
-    selected_install = (clean_install(install) if install is not None
-                        else selected.get("install", []))
+    presets = []
+    if selected.get("android_sdk"):
+        presets.append(android_sdk_command(selected["android_sdk"]))
+    if selected.get("apt"):
+        presets.append(apt_command(selected["apt"]))
+    if install is not None:
+        selected_install = clean_install(install)
+    else:
+        selected_install = selected.get("install", []) + presets
     selected_workdir = selected.get("workdir", ".")
     if os.path.isabs(selected_workdir):
         raise ProfileError("workdir must be relative")
@@ -431,6 +498,8 @@ def resolve(repo, *, cmd=None, image=None, where=None, host=None, timeout_s=None
         "schema": selected.get("schema", 1),
         "setup": selected_setup,
         "install": selected_install,
+        "android_sdk": selected.get("android_sdk", []),
+        "apt": selected.get("apt", []),
         "workdir": selected_workdir,
         "test_summary": selected.get("test_summary"),
     }

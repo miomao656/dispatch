@@ -119,15 +119,27 @@ sequenceDiagram
   `cache_root` mounted into the job (Docker) or symlinked into it (native); Gradle projects get a `.gradle-user`
   cache by default, and Cargo examples use `target=rust-target`. Caches are per worker and LRU-pruned only
   while idle.
+- **Worker inventory.** Heartbeats carry the agent version, feature flags (`docker`, `install`, `services`,
+  `native`), disk/cache headroom and Docker image inventory (including derived `dispatch-deps:*` tags and
+  last-used timestamps). `dispatch hosts`, `dispatch images`, `dispatch doctor` and `dispatch explain`
+  preflight use it; install jobs only lease to workers that advertise `install`.
+- **Failure diagnosis and retries.** `Manager.public` derives a `failure` block for failed/cancelled jobs
+  (kind, summary, hint, optional suggested `install` commands). `retry` accepts extra `install` commands; the
+  dashboard and CLI can apply the suggestion (`--fix`). Retried or dashboard-submitted jobs wait in
+  `pending_sync` until a sync client (`dispatch retry` inline or `dispatch sync-agent`) uploads the checkout.
+- **Preflight and derived images.** `dispatch explain` reports worker eligibility, base-image presence, the
+  computed `dispatch-deps:<hash>` tag and whether it is cached; `dispatch prepare` prewarms it. Derived
+  images track last use and are TTL/LRU-pruned on idle (`--deps-ttl-days`, `--deps-max`).
 - **Bounded MCP waits.** `submit`/`validate` default to `wait=false`. With `wait=true`, the bridge starts a
   detached `dispatch.follow` helper and waits up to a 25-second budget (HTTP 30 s); it returns the final
   summary if the job finishes, otherwise the submitted job id while sync/local follow-up keeps running. The
   helper survives the bridge, so a long local build is not lost if the harness bridge exits. `where=auto`
   with `wait=true` is placed as `remote` so a bounded wait does not become an implicit local build; explicit
   `where=local` runs in the detached helper.
-- **Freshness checks.** `dispatch doctor` compares local/hub versions and flags long-lived `dispatch-mcp`
-  bridge processes that predate the installed source. `dispatch --version` / `dispatch-mcp --version` print
-  the versions on each side.
+- **Freshness checks.** `dispatch doctor` compares local/hub versions, flags long-lived `dispatch-mcp` bridge
+  processes that predate the installed source (with their parent), warns about outdated worker agents/features,
+  and can terminate stale bridges with `--fix`. `dispatch --version` / `dispatch-mcp --version` print the
+  versions on each side.
 
 ## Plain-English state guide
 
