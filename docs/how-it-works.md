@@ -109,8 +109,8 @@ sequenceDiagram
 ## Sync, caches and detached waits
 
 - **Sync is client-side.** The client rsyncs (or streams a tar fallback) the working tree straight to the
-  worker's `workspace_root`; the hub never carries source. Sync excludes generated/secret paths
-  (`build`, `.gradle`, `.gradle-user`, `node_modules`, `keystore`, `*.jks`, `local.properties`, and root-level
+  worker's `workspace_root`; the hub never carries source. Sync excludes generated/VCS/secret paths
+  (`build`, `.gradle`, `.gradle-user`, `node_modules`, `.git`, `keystore`, `*.jks`, `local.properties`, and root-level
   `coverage/` unless it contains tracked source), while nested source packages such as
   `feature/workshifts/coverage` are kept. The tar fallback uses the same explicit member filter, and
   `tree_id` hashes staged changes plus untracked (including ignored) files that sync will copy.

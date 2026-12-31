@@ -4,6 +4,24 @@ All notable user-visible changes are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and releases use
 [Semantic Versioning](https://semver.org/).
 
+## [2.6.1] — 2026-12-31
+
+### Fixed
+
+- Dashboard lag: `/v1/jobs` now applies repo/repo_path/state/host/since filters, created ordering and
+  `limit` in SQLite before building public job views and failure diagnostics, and returns `total_matching`
+  for the filtered set. `/v1/status` uses a grouped state count instead of loading every job row/log, and
+  job-list queries only load stored logs for failed rows (the only state whose diagnosis reads logs).
+- Dashboard refresh fetches `/v1/status`, `/v1/hosts` and the latest 100 jobs in parallel, reports how many
+  jobs are loaded out of the total, skips rewriting unchanged job/host tables, and places the **New job**
+  card at the bottom of the page while keeping **Job log / events** at the top.
+
+### Changed
+
+- Working-tree sync now excludes `.git` metadata (rsync exclusions and tar fallback), avoiding gigabyte
+  history transfers on large checkouts while still syncing source, untracked files and `.gitignore`.
+- Docs updated for 2.6.1 (93 use cases).
+
 ## [2.6.0] — 2026-12-31
 
 ### Added

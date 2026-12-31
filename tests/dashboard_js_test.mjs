@@ -10,7 +10,8 @@ class El {
     this.id = id;
     this.value = "";
     this.textContent = "";
-    this.innerHTML = "";
+    this._innerHTML = "";
+    this.htmlWrites = 0;
     this.disabled = false;
     this.checked = true;
     this.hidden = false;
@@ -24,6 +25,8 @@ class El {
     this.clientHeight = 0;
     this.style = {};
   }
+  get innerHTML() { return this._innerHTML; }
+  set innerHTML(value) { this._innerHTML = value; this.htmlWrites += 1; }
   setAttribute(name, value) { this.attrs[name] = String(value); }
   getAttribute(name) { return this.attrs[name] ?? null; }
   addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
@@ -76,6 +79,8 @@ for (const job of jobs) byState[job.state] = (byState[job.state] || 0) + 1;
 let pendingLogResolve = null;
 let failedLogUsed = false;
 let postedBody = null;
+const fetchedUrls = [];
+let jobsTotal = null;
 const retryCalls = [];
 const notifications = [];
 const docListeners = {};
@@ -103,6 +108,7 @@ function response(body, status = 200) {
 }
 
 async function fetch(url, options = {}) {
+  fetchedUrls.push(url);
   if (options && options.method === "POST" && url === "/v1/jobs") {
     postedBody = JSON.parse(options.body || "{}");
     return response({ id: "bld-new", state: "pending_sync", repo: postedBody.repo, logs: "" }, 202);
@@ -114,7 +120,7 @@ async function fetch(url, options = {}) {
   if (url === "/v1/jobs/bld-new") return response({ id: "bld-new", state: "pending_sync", repo: "my-app", logs: "" });
   if (url === "/v1/status") return response({ version: "2.4.0", jobs: jobs.length, by_state: byState });
   if (url === "/v1/hosts") return response({ hosts });
-  if (url.startsWith("/v1/jobs?")) return response({ jobs });
+  if (url.startsWith("/v1/jobs?")) return response({ jobs, total_matching: jobsTotal ?? jobs.length });
   if (url.startsWith("/v1/jobs/")) {
     if (url.endsWith("/bld-failed")) {
       if (failedLogUsed) return response({ ...jobs[1], logs: "STALE LOG" });
@@ -174,6 +180,25 @@ assert.ok(!jobsHtml.includes("onclick="), "job rows must not use inline handlers
 assert.ok(jobsHtml.includes("&lt;img src=x onerror=globalThis.pwned=true&gt;"));
 assert.ok(!jobsHtml.includes("<img "));
 assert.equal(ctx.pwned, undefined);
+
+// Refreshing fetches status, hosts and the latest 100 jobs in parallel, and skips unchanged DOM writes.
+const jobWrites = elements.get("jobs").htmlWrites;
+const hostWrites = elements.get("hosts").htmlWrites;
+fetchedUrls.length = 0;
+await vm.runInContext("refresh(true)", ctx);
+assert.deepEqual(fetchedUrls, [
+  "/v1/status",
+  "/v1/hosts",
+  "/v1/jobs?sort=created&order=desc&limit=100",
+]);
+assert.equal(elements.get("jobs").htmlWrites, jobWrites, "unchanged jobs must not rewrite the table");
+assert.equal(elements.get("hosts").htmlWrites, hostWrites, "unchanged hosts must not rewrite the table");
+jobsTotal = 150;
+await vm.runInContext("refresh(true)", ctx);
+assert.ok(elements.get("jobcount").textContent.includes("latest 3 of 150"));
+jobsTotal = null;
+await vm.runInContext("refresh(true)", ctx);
+assert.ok(elements.get("jobcount").textContent.includes("3 shown"));
 
 vm.runInContext('setFilter("failed")', ctx);
 await flush();

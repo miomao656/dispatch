@@ -39,6 +39,10 @@ install jobs require a Docker worker and are part of the result-cache identity.
 -f`, `dispatch images` worker inventories, `sync-agent`, `doctor --fix`, worker heartbeat inventory and
 derived-image TTL/LRU pruning, plus a dashboard New job form, Retry with fix, deep links, notifications and
 accessibility controls. Build plans accept `android_sdk` and `apt` presets (additive).
+2.6.1 fixes dashboard lag (server-side job filtering/ordering/limit before public views and
+failure diagnostics, grouped `/v1/status` counts, latest-100 dashboard refresh with unchanged-DOM skipping),
+moves the New job card to the bottom while keeping Job log / events at the top, and excludes `.git` from
+working-tree sync for large repositories.
 
 ## Not part of the compatibility promise
 

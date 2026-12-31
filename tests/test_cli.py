@@ -426,6 +426,34 @@ def test_sync_tree_preserves_nested_coverage_source(monkeypatch, tmp_path):
     assert "build/out.txt" not in members and "build" not in members
 
 
+def test_sync_tree_excludes_git_metadata(monkeypatch, tmp_path):
+    src = tmp_path / "repo"
+    (src / ".git").mkdir(parents=True)
+    (src / ".git" / "config").write_text("secret-ish")
+    (src / ".gitignore").write_text("build/\n")
+    (src / "main.py").write_text("print('hi')\n")
+
+    fake, calls = _fake_subprocess()
+    monkeypatch.setattr(runner_mod.subprocess, "run", fake)
+    assert cli.sync_tree(str(src), "worker-c", "/ws/job") == "123 B"
+    rsync = next(c for c in calls if isinstance(c, list) and c[0] == "rsync")
+    assert ("--exclude", ".git") in list(zip(rsync, rsync[1:]))
+
+    seen = {}
+
+    def tar_fake(cmd, **kwargs):
+        seen.update(kwargs)
+        if isinstance(cmd, list) and cmd[0] == "ssh":
+            return SimpleNamespace(returncode=1 if "command -v rsync" in str(cmd) else 0)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(runner_mod.subprocess, "run", tar_fake)
+    assert cli.sync_tree(str(src), "worker-c", "/ws/job") == "tar stream"
+    members = seen["input"].split("\0")[:-1]
+    assert "main.py" in members and ".gitignore" in members
+    assert ".git" not in members and ".git/config" not in members
+
+
 @pytest.mark.skipif(not shutil.which("tar"), reason="tar is not installed")
 def test_tar_member_list_roundtrip_preserves_nested_coverage(tmp_path):
     src = tmp_path / "src"

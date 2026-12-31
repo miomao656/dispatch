@@ -94,6 +94,32 @@ def test_update_job_guards_fields(store):
         store.update_job("bld-1", token="nope")
 
 
+def test_query_and_count_jobs_filter_and_skip_non_failed_logs(store):
+    store.create_job(make_job("a", repo="r", repo_path="/a", state="done",
+                              created=10.0, updated=10.0, logs="done " * 100))
+    store.create_job(make_job("b", repo="r", repo_path="/b", state="failed",
+                              host="worker-c", created=20.0, updated=20.0,
+                              logs="SDK directory is not writable"))
+    store.create_job(make_job("c", repo="other", repo_path="/a", state="cancelled",
+                              host="worker-c", created=30.0, updated=30.0,
+                              logs="cancelled log"))
+    store.create_job(make_job("d", repo="r", repo_path="/b", state="done",
+                              created=40.0, updated=40.0, logs="done log"))
+
+    rows = store.query_jobs(order="desc", limit=2)
+    assert [row["id"] for row in rows] == ["d", "c"]
+    assert rows[0]["logs"] == "" and rows[1]["logs"] == ""
+    failed = store.query_jobs(state="failed")
+    assert [row["id"] for row in failed] == ["b"]
+    assert failed[0]["logs"] == "SDK directory is not writable"
+    assert [row["id"] for row in store.query_jobs(repo="r", repo_path="/b")] == ["b", "d"]
+    assert [row["id"] for row in store.query_jobs(host="worker-c")] == ["b", "c"]
+    assert [row["id"] for row in store.query_jobs(since=20)] == ["b", "c", "d"]
+    assert store.count_jobs() == 4
+    assert store.count_jobs(repo="r", state="done", since=15) == 1
+    assert store.job_state_counts() == {"done": 2, "failed": 1, "cancelled": 1}
+
+
 def test_find_cache_respects_ttl_and_exit(store):
     store.create_job(make_job(exit_code=0, state="done", updated=100.0))
     hit = store.find_cache("t1", '["pytest"]', "img", '["linux"]', now=150, ttl=100, repo="r")

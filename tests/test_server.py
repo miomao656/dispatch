@@ -46,7 +46,8 @@ def test_dashboard_progress_elapsed_and_sort_controls(http_call):
         'id="th-created"', 'id="th-elapsed"', 'aria-sort',
         "setSort('created')", "setSort('elapsed')", "progressHtml",
         "fmtElapsed", "fmtTime", 'role="progressbar"',
-        "/v1/jobs?sort=${sortKey}&order=${sortDir}",
+        "/v1/jobs?sort=${sortKey}&order=${sortDir}&limit=${JOB_FETCH_LIMIT}",
+        "Promise.all", "lastJobsHtml", "lastHostsHtml",
         'id="hssh"', "Host settings", 'data-host-action', "editHost", "saveHost",
         "downloadArtifact", "test_summary", "artifact",
         'local: [4, "local"]',
@@ -56,7 +57,8 @@ def test_dashboard_progress_elapsed_and_sort_controls(http_call):
     ):
         assert needle in html, needle
     assert (html.index('id="logTitle"') < html.index('class="stats"')
-            < html.index('id="newJobPanel"') < html.index('id="jobsTitle"'))
+            < html.index('id="jobsTitle"') < html.index('id="hostsTitle"')
+            < html.index('id="newJobPanel"') < html.index('</main>'))
 
 
 def test_dashboard_friendly_controls_and_responsive_layout(http_call):
@@ -160,6 +162,50 @@ def test_jobs_sorting_and_elapsed(http_call, manager, monkeypatch):
     assert http_call("GET", "/v1/jobs?order=sideways")[0] == 400
     _, single = http_call("GET", "/v1/jobs/b")
     assert single["elapsed"] == 200.0
+
+
+def test_jobs_limit_slices_before_public_build_and_total_matching(http_call, manager, monkeypatch):
+    for index in range(1, 6):
+        even = index % 2 == 0
+        manager.store.create_job({
+            "id": "job-%d" % index, "repo": "other" if index == 3 else "r",
+            "repo_path": "/b" if even else "/a", "cmd": "[]", "image": "i",
+            "host": "worker-c" if even else None,
+            "state": "failed" if index == 5 else "done",
+            "created": float(index), "updated": float(index),
+            "duration": None,
+            "logs": "SDK directory is not writable" if index == 5 else "done log " * 100,
+        })
+    seen = []
+    original_public = manager.public
+
+    def counting_public(job, *args, **kwargs):
+        seen.append(job["id"])
+        return original_public(job, *args, **kwargs)
+
+    monkeypatch.setattr(manager, "public", counting_public)
+    code, body = http_call("GET", "/v1/jobs?sort=created&order=desc&limit=2")
+    assert code == 200
+    assert body["total_matching"] == 5
+    assert [job["id"] for job in body["jobs"]] == ["job-5", "job-4"]
+    assert seen == ["job-5", "job-4"]
+    assert body["jobs"][0]["failure"]["kind"] == "environment"
+
+    seen.clear()
+    code, body = http_call("GET", "/v1/jobs?repo=other&limit=1")
+    assert code == 200 and body["total_matching"] == 1
+    assert [job["id"] for job in body["jobs"]] == ["job-3"]
+    assert seen == ["job-3"]
+
+    code, body = http_call("GET", "/v1/jobs?repo_path=/b&host=worker-c&state=done&order=desc&limit=1")
+    assert code == 200 and body["total_matching"] == 2
+    assert [job["id"] for job in body["jobs"]] == ["job-4"]
+    _, body = http_call("GET", "/v1/jobs?since=3.5&order=asc")
+    assert [job["id"] for job in body["jobs"]] == ["job-4", "job-5"]
+    assert body["total_matching"] == 2
+    _, body = http_call("GET", "/v1/jobs?sort=elapsed&order=asc&limit=1")
+    assert body["total_matching"] == 5
+    assert [job["id"] for job in body["jobs"]] == ["job-1"]
 
 
 def test_add_host_validation_duplicate_and_public_view(http_call):

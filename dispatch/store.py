@@ -84,6 +84,7 @@ class Store:
         self._db.executescript(SCHEMA)
         self._db.commit()
         self._migrate()
+        self._job_columns = [row[1] for row in self._db.execute("PRAGMA table_info(jobs)")]
 
     def _migrate(self):
         """Additive migrations for databases created by older versions."""
@@ -284,6 +285,43 @@ class Store:
 
     def list_jobs(self):
         return self._read("SELECT * FROM jobs ORDER BY created")
+
+    @staticmethod
+    def _job_where(repo=None, repo_path=None, state=None, host=None, since=None):
+        clauses, args = [], []
+        for column, value in (("repo", repo), ("repo_path", repo_path),
+                              ("state", state), ("host", host)):
+            if value:
+                clauses.append(column + "=?")
+                args.append(value)
+        if since is not None:
+            clauses.append("created >= ?")
+            args.append(float(since))
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        return where, args
+
+    def query_jobs(self, *, repo=None, repo_path=None, state=None, host=None, since=None,
+                   order="asc", limit=None):
+        """Return matching jobs ordered by created/id, without logs for non-failed rows."""
+        where, args = self._job_where(repo, repo_path, state, host, since)
+        direction = "DESC" if order == "desc" else "ASC"
+        columns = ", ".join(column for column in self._job_columns if column != "logs")
+        sql = ("SELECT %s, CASE WHEN state='failed' THEN logs ELSE '' END AS logs "
+               "FROM jobs%s ORDER BY created %s, id %s"
+               % (columns, where, direction, direction))
+        if limit is not None:
+            sql += " LIMIT ?"
+            args = args + [int(limit)]
+        return self._read(sql, args)
+
+    def count_jobs(self, *, repo=None, repo_path=None, state=None, host=None, since=None):
+        where, args = self._job_where(repo, repo_path, state, host, since)
+        rows = self._read("SELECT COUNT(*) AS n FROM jobs" + where, args)
+        return int(rows[0]["n"])
+
+    def job_state_counts(self):
+        rows = self._read("SELECT state, COUNT(*) AS n FROM jobs GROUP BY state")
+        return {row["state"]: int(row["n"]) for row in rows}
 
     def update_job(self, job_id, **fields):
         if not fields:

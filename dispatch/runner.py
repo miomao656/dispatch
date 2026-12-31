@@ -20,7 +20,7 @@ try:
 except ImportError:  # pragma: no cover - macOS/Linux have fcntl
     fcntl = None
 
-EXCLUDES = ["node_modules", "target", "build", ".dart_tool", ".gradle", ".venv",
+EXCLUDES = ["node_modules", "target", "build", ".dart_tool", ".gradle", ".venv", ".git",
             "__pycache__", "Pods", ".home", ".cargo", ".cache", ".npm", "dist",
             ".gradle-user", "keystore", "*.keystore", "*.jks", "local.properties"]
 ROOT_EXCLUDES = ["coverage"]

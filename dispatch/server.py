@@ -479,8 +479,8 @@ class Manager:
         job = self.store.get_job(job_id)
         return (job, 200, None) if job else (None, 404, {"error": "unknown job"})
 
-    def jobs(self, sort="created", order="asc", limit=None, repo=None, repo_path=None,
-             state=None, host=None, since=None):
+    def jobs_page(self, sort="created", order="asc", limit=None, repo=None, repo_path=None,
+                  state=None, host=None, since=None):
         if sort not in SORT_FIELDS:
             raise ValueError("sort must be one of: %s" % ", ".join(SORT_FIELDS))
         if order not in SORT_ORDERS:
@@ -491,23 +491,23 @@ class Manager:
         if since is not None and (isinstance(since, bool) or not isinstance(since, (int, float))):
             raise ValueError("since must be a number")
         now = time.time()
-        jobs = [self.public(job, now=now, include_logs=False)
-                for job in self.store.list_jobs()]
-        if repo:
-            jobs = [job for job in jobs if job.get("repo") == repo]
-        if repo_path:
-            jobs = [job for job in jobs if job.get("repo_path") == repo_path]
-        if state:
-            jobs = [job for job in jobs if job.get("state") == state]
-        if host:
-            jobs = [job for job in jobs if job.get("host") == host]
-        if since is not None:
-            jobs = [job for job in jobs if float(job.get("created") or 0) >= float(since)]
-        jobs.sort(key=lambda job: (job[sort], job["created"], job["id"]),
-                  reverse=order == "desc")
-        if limit is not None:
-            jobs = jobs[:limit]
-        return jobs
+        rows = self.store.query_jobs(
+            repo=repo, repo_path=repo_path, state=state, host=host, since=since,
+            order=order if sort == "created" else "asc",
+            limit=limit if sort == "created" else None)
+        total = self.store.count_jobs(
+            repo=repo, repo_path=repo_path, state=state, host=host, since=since)
+        if sort == "elapsed":
+            rows.sort(key=lambda job: (round(_job_elapsed(job, now), 2),
+                                       job["created"], job["id"]),
+                      reverse=order == "desc")
+            if limit is not None:
+                rows = rows[:limit]
+        return ([self.public(job, now=now, include_logs=False) for job in rows], total)
+
+    def jobs(self, sort="created", order="asc", limit=None, repo=None, repo_path=None,
+             state=None, host=None, since=None):
+        return self.jobs_page(sort, order, limit, repo, repo_path, state, host, since)[0]
 
     def ready(self, job_id, body):
         job = self.store.get_job(job_id)
@@ -1254,11 +1254,8 @@ class Manager:
         return changed
 
     def status(self):
-        jobs = self.store.list_jobs()
-        by_state = {}
-        for job in jobs:
-            by_state[job["state"]] = by_state.get(job["state"], 0) + 1
-        return {"version": __version__, "jobs": len(jobs), "by_state": by_state,
+        by_state = self.store.job_state_counts()
+        return {"version": __version__, "jobs": sum(by_state.values()), "by_state": by_state,
                 "hosts": self.hosts()}
 
     def metrics(self):
@@ -1504,11 +1501,14 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 limit = query.get("limit", [None])[0]
                 limit = int(limit) if limit not in (None, "") else None
+                if limit is not None and (limit < 1 or limit > 1000):
+                    raise ValueError("limit must be an integer between 1 and 1000")
                 since = query.get("since", [None])[0]
                 since = float(since) if since not in (None, "") else None
-                jobs = mgr.jobs(
+                jobs, total = mgr.jobs_page(
                     sort=query.get("sort", ["created"])[0],
                     order=query.get("order", ["asc"])[0],
+                    limit=limit,
                     repo=query.get("repo", [""])[0],
                     repo_path=query.get("repo_path", [""])[0],
                     state=query.get("state", [""])[0],
@@ -1517,11 +1517,6 @@ class Handler(BaseHTTPRequestHandler):
                 )
             except ValueError as exc:
                 return self._send(400, {"error": str(exc)})
-            total = len(jobs)
-            if limit is not None:
-                if limit < 1 or limit > 1000:
-                    return self._send(400, {"error": "limit must be an integer between 1 and 1000"})
-                jobs = jobs[:limit]
             return self._send(200, {"jobs": jobs, "total_matching": total})
         if path.startswith("/v1/jobs/") and path.endswith("/artifact"):
             job_id = path.split("/")[3]

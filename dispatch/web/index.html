@@ -300,41 +300,6 @@
     </button>
   </section>
 
-  <section class="panel" id="newJobPanel" aria-labelledby="newJobTitle">
-    <div class="panel-head">
-      <div>
-        <h2 id="newJobTitle">New job</h2>
-        <p class="hint">Submit from a checkout on a sync host (run <code>dispatch sync-agent</code> there), or load fields from a recent job.</p>
-      </div>
-      <div class="toolbar">
-        <label class="field inline">Load from job
-          <select id="newJobTemplate" aria-label="Load fields from a recent job">
-            <option value="">Choose a job…</option>
-          </select>
-        </label>
-      </div>
-    </div>
-    <div class="form-grid">
-      <label class="field">Repo name<input id="njRepo" placeholder="my-app" autocomplete="off"></label>
-      <label class="field">Repo path on sync host<input id="njRepoPath" placeholder="/path/to/checkout" autocomplete="off"></label>
-      <label class="field">Image<input id="njImage" placeholder="dispatch-android-sdk:37" autocomplete="off"></label>
-      <label class="field">Working directory<input id="njWorkdir" placeholder="androidApp (optional)" autocomplete="off"></label>
-      <label class="field">Needs<input id="njNeeds" value="linux" placeholder="linux"></label>
-      <label class="field">Timeout (s)<input id="njTimeout" type="number" min="1" value="1800"></label>
-    </div>
-    <label class="field" style="margin-top:10px">Command<textarea id="njCommand" rows="2" placeholder="./gradlew test --console=plain"></textarea></label>
-    <div class="form-grid two">
-      <label class="field">Install commands (one per line)<textarea id="njInstall" rows="3" placeholder="optional: sdkmanager --install 'platforms;android-37.1'"></textarea></label>
-      <label class="field">Environment (KEY=VALUE per line)<textarea id="njEnv" rows="3" placeholder="optional: ANDROID_HOME=/opt/android-sdk-linux"></textarea></label>
-    </div>
-    <div id="njPreview" class="preview" role="status" aria-live="polite">Fill in a repo path, image and command to preview the job.</div>
-    <div class="form-actions">
-      <button class="btn primary" id="njSubmit" type="button">Submit job</button>
-      <button class="btn" id="njClear" type="button">Clear</button>
-      <span class="hint" id="njStatus"></span>
-    </div>
-  </section>
-
   <section class="panel" aria-labelledby="jobsTitle">
     <div class="panel-head">
       <div>
@@ -396,6 +361,41 @@
         </div>
       </details>
       <div id="token" role="status" aria-live="polite"></div>
+  </section>
+
+  <section class="panel" id="newJobPanel" aria-labelledby="newJobTitle">
+    <div class="panel-head">
+      <div>
+        <h2 id="newJobTitle">New job</h2>
+        <p class="hint">Submit from a checkout on a sync host (run <code>dispatch sync-agent</code> there), or load fields from a recent job.</p>
+      </div>
+      <div class="toolbar">
+        <label class="field inline">Load from job
+          <select id="newJobTemplate" aria-label="Load fields from a recent job">
+            <option value="">Choose a job…</option>
+          </select>
+        </label>
+      </div>
+    </div>
+    <div class="form-grid">
+      <label class="field">Repo name<input id="njRepo" placeholder="my-app" autocomplete="off"></label>
+      <label class="field">Repo path on sync host<input id="njRepoPath" placeholder="/path/to/checkout" autocomplete="off"></label>
+      <label class="field">Image<input id="njImage" placeholder="dispatch-android-sdk:37" autocomplete="off"></label>
+      <label class="field">Working directory<input id="njWorkdir" placeholder="androidApp (optional)" autocomplete="off"></label>
+      <label class="field">Needs<input id="njNeeds" value="linux" placeholder="linux"></label>
+      <label class="field">Timeout (s)<input id="njTimeout" type="number" min="1" value="1800"></label>
+    </div>
+    <label class="field" style="margin-top:10px">Command<textarea id="njCommand" rows="2" placeholder="./gradlew test --console=plain"></textarea></label>
+    <div class="form-grid two">
+      <label class="field">Install commands (one per line)<textarea id="njInstall" rows="3" placeholder="optional: sdkmanager --install 'platforms;android-37.1'"></textarea></label>
+      <label class="field">Environment (KEY=VALUE per line)<textarea id="njEnv" rows="3" placeholder="optional: ANDROID_HOME=/opt/android-sdk-linux"></textarea></label>
+    </div>
+    <div id="njPreview" class="preview" role="status" aria-live="polite">Fill in a repo path, image and command to preview the job.</div>
+    <div class="form-actions">
+      <button class="btn primary" id="njSubmit" type="button">Submit job</button>
+      <button class="btn" id="njClear" type="button">Clear</button>
+      <span class="hint" id="njStatus"></span>
+    </div>
   </section>
 </main>
 <div id="notice" role="status" aria-live="polite"></div>
@@ -539,6 +539,7 @@ async function api(method, path, body) {
 
 let hostCache = [];
 let allJobs = [];
+let allJobsTotal = 0;
 let statusData = null;
 let selectedJob = null;
 let stateFilter = "all";
@@ -551,6 +552,9 @@ let logRequestId = 0;
 let previousJobStates = null;
 let firstRefreshDone = false;
 let templateSignature = "";
+const JOB_FETCH_LIMIT = 100;
+let lastJobsHtml = "";
+let lastHostsHtml = "";
 const unseenTerminal = new Set();
 let notifyEnabled = false;
 try { notifyEnabled = localStorage.getItem("dispatch_notify") === "1"; } catch (_) {}
@@ -744,19 +748,26 @@ function renderStats() {
 
 function renderJobs() {
   const filtered = allJobs.filter(matchesFilter);
-  const total = allJobs.length;
+  const total = allJobsTotal || allJobs.length;
+  const capped = total > allJobs.length;
+  const unfiltered = stateFilter === "all" && !searchQuery;
+  const suffix = capped && unfiltered ? ` · latest ${allJobs.length} of ${total}` : "";
   el("jobcount").textContent = filtered.length
-    ? (filtered.length > 40 ? `showing 40 of ${filtered.length} matching` : `${filtered.length} shown`)
+    ? (filtered.length > 40 ? `showing 40 of ${filtered.length} matching` : `${filtered.length} shown`) + suffix
     : "";
   if (!filtered.length) {
     const message = total
       ? 'No jobs match your search or filter.'
-      : 'No jobs yet.<br><span class="muted">Use the <strong>New job</strong> form above, or run <code>dispatch validate --repo .</code> / the MCP <code>validate</code> tool.</span>';
+      : 'No jobs yet.<br><span class="muted">Use the <strong>New job</strong> form below, or run <code>dispatch validate --repo .</code> / the MCP <code>validate</code> tool.</span>';
     const clear = total ? ' <button type="button" class="btn small" onclick="clearFilters()">Clear filters</button>' : "";
-    el("jobs").innerHTML = `<tr><td colspan="10" class="empty">${message}${clear}</td></tr>`;
+    const html = `<tr><td colspan="10" class="empty">${message}${clear}</td></tr>`;
+    if (html !== lastJobsHtml) {
+      el("jobs").innerHTML = html;
+      lastJobsHtml = html;
+    }
     return;
   }
-  el("jobs").innerHTML = filtered.slice(0, 40).map((j) => {
+  const html = filtered.slice(0, 40).map((j) => {
     const terminal = ["done", "failed", "cancelled"].includes(j.state);
     const failure = j.failure && (j.failure.summary || j.failure.hint) ? j.failure : null;
     const failureNote = failure
@@ -794,6 +805,10 @@ function renderJobs() {
       <td>${j.cache_hit ? '<span class="badge hit">hit</span>' : '<span class="muted">—</span>'}</td>
       <td class="actions"><button type="button" class="btn small" data-job-action="logs" data-job="${esc(j.id)}">Logs</button> ${button}${fixButton}${artifact}</td></tr>`;
   }).join("");
+  if (html !== lastJobsHtml) {
+    el("jobs").innerHTML = html;
+    lastJobsHtml = html;
+  }
 }
 
 function renderHosts() {
@@ -803,30 +818,30 @@ function renderHosts() {
   el("hostSummary").textContent = hostCache.length
     ? `${ready} of ${hostCache.length} ready · ${activeCount} active ${activeCount === 1 ? "job" : "jobs"}`
     : "No workers registered yet.";
+  let html;
   if (!hostCache.length) {
-    el("hosts").innerHTML = '<tr><td colspan="6" class="empty">No workers yet. Use Host settings below to add one.</td></tr>';
-    return;
-  }
-  el("hosts").innerHTML = hostCache.map((h) => {
-    const action = h.status === "draining" ? "undrain" : "drain";
-    const actionLabel = action === "drain" ? "Drain" : "Undrain";
-    const running = allJobs.filter((j) => j.host === h.name && j.state === "running").length;
-    const pending = allJobs.filter((j) => j.host === h.name && ["pending_sync", "ready"].includes(j.state)).length;
-    const statusClass = h.status === "ready" ? "ok" : h.status === "draining" ? "warn" : "err";
-    const features = Array.isArray(h.features) ? h.features : [];
-    const installLabel = h.backend === "docker"
-      ? (features.includes("install") ? "install ✓" : '<span class="warn">install ✗</span>') : "native";
-    const inventoryParts = [`agent ${esc(h.agent_version || "unknown")}`, installLabel];
-    if (h.disk_free_mb !== null && h.disk_free_mb !== undefined) inventoryParts.push("disk " + esc(fmtStorageMb(h.disk_free_mb)));
-    if (h.cache_used_mb !== null && h.cache_used_mb !== undefined) inventoryParts.push("cache " + esc(fmtStorageMb(h.cache_used_mb)));
-    const hostImages = Array.isArray(h.images) ? h.images : [];
-    const derived = hostImages.filter((image) => image && image.derived);
-    const derivedSize = derived.reduce((total, image) => total + (Number(image.size_mb) || 0), 0);
-    const derivedWarning = derived.length > 2 || derivedSize > 8192;
-    const derivedNote = derived.length
-      ? `<div class="host-inventory${derivedWarning ? " warn" : ""}">${derivedWarning ? "⚠ " : ""}derived images: ${derived.length} · ${esc(fmtStorageMb(derivedSize))}</div>` : "";
-    const inventoryNote = `<div class="host-inventory">${inventoryParts.join(" · ")}</div>${derivedNote}`;
-    return `<tr><td><span class="host-name">${esc(h.name)}</span><div class="muted small host-meta">${esc(OS_LABELS[h.os] || h.os || "unknown")} · ${esc(h.scope || "remote")} · uid ${esc(h.uid)}</div>${inventoryNote}</td>
+    html = '<tr><td colspan="6" class="empty">No workers yet. Use Host settings below to add one.</td></tr>';
+  } else {
+    html = hostCache.map((h) => {
+      const action = h.status === "draining" ? "undrain" : "drain";
+      const actionLabel = action === "drain" ? "Drain" : "Undrain";
+      const running = allJobs.filter((j) => j.host === h.name && j.state === "running").length;
+      const pending = allJobs.filter((j) => j.host === h.name && ["pending_sync", "ready"].includes(j.state)).length;
+      const statusClass = h.status === "ready" ? "ok" : h.status === "draining" ? "warn" : "err";
+      const features = Array.isArray(h.features) ? h.features : [];
+      const installLabel = h.backend === "docker"
+        ? (features.includes("install") ? "install ✓" : '<span class="warn">install ✗</span>') : "native";
+      const inventoryParts = [`agent ${esc(h.agent_version || "unknown")}`, installLabel];
+      if (h.disk_free_mb !== null && h.disk_free_mb !== undefined) inventoryParts.push("disk " + esc(fmtStorageMb(h.disk_free_mb)));
+      if (h.cache_used_mb !== null && h.cache_used_mb !== undefined) inventoryParts.push("cache " + esc(fmtStorageMb(h.cache_used_mb)));
+      const hostImages = Array.isArray(h.images) ? h.images : [];
+      const derived = hostImages.filter((image) => image && image.derived);
+      const derivedSize = derived.reduce((total, image) => total + (Number(image.size_mb) || 0), 0);
+      const derivedWarning = derived.length > 2 || derivedSize > 8192;
+      const derivedNote = derived.length
+        ? `<div class="host-inventory${derivedWarning ? " warn" : ""}">${derivedWarning ? "⚠ " : ""}derived images: ${derived.length} · ${esc(fmtStorageMb(derivedSize))}</div>` : "";
+      const inventoryNote = `<div class="host-inventory">${inventoryParts.join(" · ")}</div>${derivedNote}`;
+      return `<tr><td><span class="host-name">${esc(h.name)}</span><div class="muted small host-meta">${esc(OS_LABELS[h.os] || h.os || "unknown")} · ${esc(h.scope || "remote")} · uid ${esc(h.uid)}</div>${inventoryNote}</td>
       <td title="${esc(h.ssh_host || "")}">${esc(h.ssh_host || "—")}</td>
       <td>${esc((h.labels || []).join(", "))}</td>
       <td title="running jobs / slots, plus jobs syncing or ready for this worker"><b>${running}</b><span class="muted"> / ${esc(h.slots)}</span>${pending ? `<div class="muted small">+${pending} waiting</div>` : ""}</td>
@@ -835,9 +850,15 @@ function renderHosts() {
       <button type="button" class="btn small" data-host-action="${action}" data-host="${esc(h.name)}">${actionLabel}</button>
       <button type="button" class="btn small" data-host-action="rotate" data-host="${esc(h.name)}">Rotate</button>
       <button type="button" class="btn small danger" data-host-action="remove" data-host="${esc(h.name)}">Remove</button></div></td></tr>`;
-  }).join("");
-  for (const button of el("hosts").querySelectorAll("button[data-host-action]")) {
-    button.onclick = () => hostAction(button.dataset.hostAction, button.dataset.host);
+    }).join("");
+  }
+  if (html !== lastHostsHtml) {
+    const hostsNode = el("hosts");
+    hostsNode.innerHTML = html;
+    lastHostsHtml = html;
+    for (const button of hostsNode.querySelectorAll("button[data-host-action]")) {
+      button.onclick = () => hostAction(button.dataset.hostAction, button.dataset.host);
+    }
   }
 }
 
@@ -1203,6 +1224,9 @@ async function hostAction(action, name) {
 }
 
 function handleUnauthorized() {
+  lastJobsHtml = "";
+  lastHostsHtml = "";
+  allJobsTotal = 0;
   setConnection("warn", "Token required");
   if (!allJobs.length) {
     el("jobs").innerHTML = '<tr><td colspan="10" class="empty">Enter the client token above to load jobs.<br><span class="muted">The token is stored only in this browser’s local storage.</span></td></tr>';
@@ -1221,21 +1245,29 @@ async function refresh(force) {
   if (!force && (!el("autoRefresh").checked || document.hidden)) return;
   refreshing = true;
   try {
-    const res = await fetch("/v1/status", { headers: authHeaders() });
-    if (res.status === 401) { handleUnauthorized(); return; }
+    const [res, hostsRes, jobsRes] = await Promise.all([
+      fetch("/v1/status", { headers: authHeaders() }),
+      fetch("/v1/hosts", { headers: authHeaders() }),
+      fetch(`/v1/jobs?sort=${sortKey}&order=${sortDir}&limit=${JOB_FETCH_LIMIT}`, { headers: authHeaders() }),
+    ]);
+    if (res.status === 401 || hostsRes.status === 401 || jobsRes.status === 401) {
+      handleUnauthorized();
+      return;
+    }
     if (!res.ok) throw new Error("HTTP " + res.status);
+    if (!hostsRes.ok) throw new Error("HTTP " + hostsRes.status);
+    if (!jobsRes.ok) throw new Error("HTTP " + jobsRes.status);
     const st = await res.json();
     statusData = st;
     authWarned = false;
     networkWarned = false;
     setConnection("ok", "Connected · v" + (st.version || "?"));
     el("ts").textContent = "Updated " + new Date().toLocaleTimeString([], { hour12: false });
-    const hostsRes = await fetch("/v1/hosts", { headers: authHeaders() });
-    if (hostsRes.status === 401) { handleUnauthorized(); return; }
     hostCache = (await hostsRes.json()).hosts || [];
-    const jobsRes = await fetch(`/v1/jobs?sort=${sortKey}&order=${sortDir}`, { headers: authHeaders() });
-    if (jobsRes.status === 401) { handleUnauthorized(); return; }
-    allJobs = (await jobsRes.json()).jobs || [];
+    const jobsPayload = await jobsRes.json();
+    allJobs = jobsPayload.jobs || [];
+    const reportedTotal = Number(jobsPayload.total_matching);
+    allJobsTotal = Number.isFinite(reportedTotal) ? reportedTotal : allJobs.length;
     renderStats();
     renderHosts();
     renderJobs();
