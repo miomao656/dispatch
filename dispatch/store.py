@@ -300,15 +300,34 @@ class Store:
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         return where, args
 
+    def _job_select(self):
+        columns = ", ".join(column for column in self._job_columns if column != "logs")
+        return ("SELECT %s, CASE WHEN state='failed' THEN logs ELSE '' END AS logs "
+                "FROM jobs" % columns)
+
+    def query_jobs_meta(self, *, repo=None, repo_path=None, state=None, host=None, since=None):
+        """Return matching jobs without log content, for ordering before a slice."""
+        where, args = self._job_where(repo, repo_path, state, host, since)
+        columns = ", ".join(column for column in self._job_columns if column != "logs")
+        return self._read("SELECT %s FROM jobs%s" % (columns, where), args)
+
+    def jobs_with_logs(self, job_ids):
+        """Fetch selected jobs in the given order; logs only for failed rows."""
+        ids = list(job_ids)
+        if not ids:
+            return []
+        rows = self._read(
+            self._job_select() + " WHERE id IN (%s)" % ",".join("?" * len(ids)), ids)
+        by_id = {row["id"]: row for row in rows}
+        return [by_id[job_id] for job_id in ids if job_id in by_id]
+
     def query_jobs(self, *, repo=None, repo_path=None, state=None, host=None, since=None,
                    order="asc", limit=None):
         """Return matching jobs ordered by created/id, without logs for non-failed rows."""
         where, args = self._job_where(repo, repo_path, state, host, since)
         direction = "DESC" if order == "desc" else "ASC"
-        columns = ", ".join(column for column in self._job_columns if column != "logs")
-        sql = ("SELECT %s, CASE WHEN state='failed' THEN logs ELSE '' END AS logs "
-               "FROM jobs%s ORDER BY created %s, id %s"
-               % (columns, where, direction, direction))
+        sql = (self._job_select() + where + " ORDER BY created %s, id %s"
+               % (direction, direction))
         if limit is not None:
             sql += " LIMIT ?"
             args = args + [int(limit)]

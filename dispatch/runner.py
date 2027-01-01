@@ -26,16 +26,60 @@ EXCLUDES = ["node_modules", "target", "build", ".dart_tool", ".gradle", ".venv",
 ROOT_EXCLUDES = ["coverage"]
 
 
-def _excluded_path(name, root_excludes):
+def _excluded_path(name, root_excludes, user_excludes=()):
     """Whether a relative path is a generated/secret sync exclusion.
 
     ``ROOT_EXCLUDES`` are output directories only at the repository root, so
     tracked source packages such as ``feature/workshifts/coverage`` survive.
+    ``user_excludes`` come from the repo's optional ``.dispatchignore`` file.
     """
     parts = name.split("/")
     if parts and any(fnmatch.fnmatch(parts[0], pattern) for pattern in root_excludes):
         return True
-    return any(fnmatch.fnmatch(part, pattern) for part in parts for pattern in EXCLUDES)
+    if any(fnmatch.fnmatch(part, pattern) for part in parts for pattern in EXCLUDES):
+        return True
+    for pattern in user_excludes:
+        anchored = pattern.startswith("/")
+        pieces = pattern.lstrip("/").split("/")
+        if anchored or len(pieces) > 1:
+            if len(pieces) <= len(parts) and all(
+                    fnmatch.fnmatch(parts[index], piece)
+                    for index, piece in enumerate(pieces)):
+                return True
+        elif any(fnmatch.fnmatch(part, pieces[0]) for part in parts):
+            return True
+    return False
+
+
+def _user_excludes(src):
+    """Read one-pattern-per-line exclusions from ``.dispatchignore`` at the repo root."""
+    patterns = []
+    try:
+        with open(os.path.join(src, ".dispatchignore"), encoding="utf-8",
+                  errors="replace") as handle:
+            lines = handle.read().splitlines()
+    except OSError:
+        return patterns
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        line = line.rstrip("/")
+        if line:
+            patterns.append(line)
+    return patterns
+
+
+def _user_git_excludes(patterns):
+    """Map ``.dispatchignore`` patterns to git pathspec exclusions."""
+    specs = []
+    for pattern in patterns:
+        if pattern.startswith("/") or "/" in pattern:
+            base = ":(exclude,glob)" + pattern.lstrip("/")
+        else:
+            base = ":(exclude,glob)**/" + pattern
+        specs.extend([base, base + "/**"])
+    return specs
 
 
 def _git(src, *args):
@@ -63,13 +107,14 @@ def _sync_paths(src):
     """Relative member paths for the tar fallback, using the same exclusions."""
     paths = []
     root_excludes = _root_excludes(src)
+    user_excludes = _user_excludes(src)
 
     def walk(rel_dir):
         directory = os.path.join(src, rel_dir) if rel_dir else src
         with os.scandir(directory) as entries:
             for entry in entries:
                 rel = entry.name if not rel_dir else rel_dir + "/" + entry.name
-                if _excluded_path(rel, root_excludes):
+                if _excluded_path(rel, root_excludes, user_excludes):
                     continue
                 paths.append(rel)
                 if entry.is_dir(follow_symlinks=False):
@@ -83,14 +128,16 @@ def _sync_paths(src):
 def tree_id(path):
     """Stable short hash of the working tree that will be synced."""
     root_excludes = _root_excludes(path)
-    exclude_paths = [":(exclude)" + name for name in root_excludes]
+    user_excludes = _user_excludes(path)
+    exclude_paths = ([":(exclude)" + name for name in root_excludes]
+                     + _user_git_excludes(user_excludes))
     raw = (_git(path, "rev-parse", "HEAD")
            + _git(path, "diff", "HEAD", "--binary", "--", ".", *exclude_paths)
            + _git(path, "status", "--porcelain", "--", ".", *exclude_paths))
     digest = hashlib.sha256(raw.encode())
     untracked = _git(path, "ls-files", "--others", "-z")
     for name in sorted(filter(None, untracked.split("\0"))):
-        if _excluded_path(name, root_excludes):
+        if _excluded_path(name, root_excludes, user_excludes):
             continue
         digest.update(b"\0" + name.encode())
         try:
@@ -107,11 +154,15 @@ def sync_tree(src, host, workspace):
     subprocess.run(["ssh", host, "mkdir -p " + shlex.quote(workspace)], check=True)
     has_rsync = subprocess.run(["ssh", host, "command -v rsync"],
                                capture_output=True).returncode == 0
+    user_excludes = _user_excludes(src)
     if has_rsync:
         cmd = ["rsync", "-az", "--delete", "--stats", "--no-owner", "--no-group",
                "-e", "ssh"]
         for name in EXCLUDES:
             cmd += ["--exclude", name]
+        for name in user_excludes:
+            anchored = name.startswith("/") or "/" in name
+            cmd += ["--exclude", ("/" + name.lstrip("/")) if anchored else name]
         for name in _root_excludes(src):
             cmd += ["--exclude", "/" + name]
         cmd += [src.rstrip("/") + "/", "%s:%s/" % (host, workspace)]

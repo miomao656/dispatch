@@ -118,6 +118,14 @@ def test_query_and_count_jobs_filter_and_skip_non_failed_logs(store):
     assert store.count_jobs() == 4
     assert store.count_jobs(repo="r", state="done", since=15) == 1
     assert store.job_state_counts() == {"done": 2, "failed": 1, "cancelled": 1}
+    meta = store.query_jobs_meta()
+    assert [row["id"] for row in meta] == ["a", "b", "c", "d"]
+    assert all("logs" not in row for row in meta)
+    assert store.jobs_with_logs([]) == []
+    selected = store.jobs_with_logs(["b", "d", "missing"])
+    assert [row["id"] for row in selected] == ["b", "d"]
+    assert selected[0]["logs"] == "SDK directory is not writable"
+    assert selected[1]["logs"] == ""
 
 
 def test_find_cache_respects_ttl_and_exit(store):

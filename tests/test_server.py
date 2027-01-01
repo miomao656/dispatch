@@ -206,6 +206,10 @@ def test_jobs_limit_slices_before_public_build_and_total_matching(http_call, man
     _, body = http_call("GET", "/v1/jobs?sort=elapsed&order=asc&limit=1")
     assert body["total_matching"] == 5
     assert [job["id"] for job in body["jobs"]] == ["job-1"]
+    _, body = http_call("GET", "/v1/jobs?sort=elapsed&order=desc&limit=1")
+    assert body["total_matching"] == 5
+    assert [job["id"] for job in body["jobs"]] == ["job-5"]
+    assert body["jobs"][0]["failure"]["kind"] == "environment"
 
 
 def test_add_host_validation_duplicate_and_public_view(http_call):

@@ -57,7 +57,10 @@ def diagnose_failure(job):
                      "`dispatch retry %s --fix`." % (package, job_id)),
             "install": [command],
         }
-    if _MISSING_IMAGE_RE.search(text):
+    lowered = text.lower()
+    if (("unable to find image" in lowered or "pull access denied" in lowered
+         or "no such image" in lowered or ("image" in lowered and "not found" in lowered))
+            and _MISSING_IMAGE_RE.search(text)):
         return {
             "kind": "environment",
             "summary": "Worker image is missing",
@@ -73,7 +76,10 @@ def diagnose_failure(job):
             "hint": ("Inspect the install step in the log, fix the plan's install "
                      "commands, then retry."),
         }
-    if exit_code == 137 or _OOM_RE.search(text):
+    if exit_code == 137 or (("out of memory" in lowered or "oomkilled" in lowered
+                              or "cannot allocate memory" in lowered
+                              or "memoryerror" in lowered)
+                             and _OOM_RE.search(text)):
         return {
             "kind": "resource",
             "summary": "Job ran out of memory",

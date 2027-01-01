@@ -4,6 +4,23 @@ All notable user-visible changes are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and releases use
 [Semantic Versioning](https://semver.org/).
 
+## [2.7.0] — 2027-01-01
+
+### Added
+
+- Repo-root `.dispatchignore` for user-configurable sync exclusions: one pattern per line, `#` comments,
+  blank lines ignored, optional leading/trailing slashes. Patterns without `/` match a file or directory
+  name at any depth (for example `.tool-debug/`, `*.log`); patterns containing `/` match from the repo root
+  (for example `docs/generated` or `/root.tmp`). Exclusions apply consistently to rsync, the tar fallback,
+  and `tree_id` caching, so changing an excluded path does not invalidate cached results.
+
+### Changed
+
+- Elapsed-sorted job lists rank lightweight metadata rows first and fetch selected logs only for the final
+  slice; failure diagnosis uses fast lowercase pre-checks before the missing-image/OOM regexes, reducing
+  log-scanning cost for large failed jobs.
+- Docs updated for 2.7.0 (93 use cases).
+
 ## [2.6.1] — 2026-12-31
 
 ### Fixed

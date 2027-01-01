@@ -491,18 +491,22 @@ class Manager:
         if since is not None and (isinstance(since, bool) or not isinstance(since, (int, float))):
             raise ValueError("since must be a number")
         now = time.time()
-        rows = self.store.query_jobs(
-            repo=repo, repo_path=repo_path, state=state, host=host, since=since,
-            order=order if sort == "created" else "asc",
-            limit=limit if sort == "created" else None)
-        total = self.store.count_jobs(
-            repo=repo, repo_path=repo_path, state=state, host=host, since=since)
         if sort == "elapsed":
-            rows.sort(key=lambda job: (round(_job_elapsed(job, now), 2),
+            meta = self.store.query_jobs_meta(
+                repo=repo, repo_path=repo_path, state=state, host=host, since=since)
+            meta.sort(key=lambda job: (round(_job_elapsed(job, now), 2),
                                        job["created"], job["id"]),
                       reverse=order == "desc")
+            total = len(meta)
             if limit is not None:
-                rows = rows[:limit]
+                meta = meta[:limit]
+            rows = self.store.jobs_with_logs([job["id"] for job in meta])
+        else:
+            rows = self.store.query_jobs(
+                repo=repo, repo_path=repo_path, state=state, host=host, since=since,
+                order=order, limit=limit)
+            total = self.store.count_jobs(
+                repo=repo, repo_path=repo_path, state=state, host=host, since=since)
         return ([self.public(job, now=now, include_logs=False) for job in rows], total)
 
     def jobs(self, sort="created", order="asc", limit=None, repo=None, repo_path=None,

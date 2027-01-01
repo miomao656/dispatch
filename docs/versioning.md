@@ -43,6 +43,9 @@ accessibility controls. Build plans accept `android_sdk` and `apt` presets (addi
 failure diagnostics, grouped `/v1/status` counts, latest-100 dashboard refresh with unchanged-DOM skipping),
 moves the New job card to the bottom while keeping Job log / events at the top, and excludes `.git` from
 working-tree sync for large repositories.
+2.7.0 adds optional repo-root `.dispatchignore` patterns for user-configurable sync/cache exclusions
+(rsync, tar fallback, `tree_id`) and a faster elapsed-sort path that ranks metadata before fetching the
+selected job logs (plus fast pre-checks in failure diagnosis). These are additive.
 
 ## Not part of the compatibility promise
 
@@ -70,3 +73,4 @@ minor releases add backward-compatible behavior, and major releases may change s
 | 2.4.x | Coverage/tar sync fixes, Gradle cache default, LRU placement, friendlier dashboard, detached MCP wait helper, `doctor`/`--version`, optional Android API-37 image recipe. |
 | 2.5.x | Build-plan `install` for root dependency installation baked into a cached worker image (`dispatch-deps:<hash>`). |
 | 2.6.x | Failure hints/retry fixes, plan-aware run/preflight/prepare/init/watch/sync-agent, worker inventory/doctor checks, dashboard New job/notifications/a11y, derived-image TTL/LRU. |
+| 2.7.0 | Optional `.dispatchignore` sync/cache exclusions; faster elapsed sort and failure diagnosis. |

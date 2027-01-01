@@ -46,7 +46,7 @@ You need the hub URL and a client token. With the bootstrap wrappers, configurat
 `~/.config/dispatch/client.env`:
 
 ```bash
-./bootstrap.sh client                 # or: uv tool install "git+https://github.com/miomao656/dispatch@v2.6.1"
+./bootstrap.sh client                 # or: uv tool install "git+https://github.com/miomao656/dispatch@v2.7.0"
 dispatch doctor                       # local + hub versions match, no stale MCP bridges
 dispatch hosts                        # live workers say "ready"; stopped ones are "stale"
 dispatch run --repo ~/projects/my-app --image python:3.14-slim -- 'python3 -m pytest -q'
@@ -307,6 +307,15 @@ each; NUL is rejected. `explain` redacts env values.
 **Plan env is not a secret store:** values are stored plaintext in hub SQLite and sent to the worker lease —
 do not put secrets in build plans.
 
+For builds with dependencies and environment setup, combine the plan fields: `image` supplies the toolchain;
+`install` / `android_sdk` / `apt` run once as root and are baked into the cached `dispatch-deps:<hash>` image
+(plan `env` is available as build args there); `env` sets runtime variables; `setup` runs per-job non-root
+preparation before `cmd`; `cache` mounts persistent dependency caches; `services` adds Docker sidecars.
+`install` and `services` require a Docker worker (not native/local), and the worker needs network access
+while `install` builds the derived image; `setup` cannot write root-owned system/SDK paths. Use
+`dispatch explain --repo .` to inspect the resolved plan, preflight and derived-image cache status,
+`dispatch prepare --repo .` to prewarm it, then `dispatch validate --repo .` to run.
+
 Without a plan, detection covers:
 
 | Project | Marker | Default image | Default command |
@@ -464,7 +473,7 @@ fails it.
   `dispatch doctor --fix` terminates stale bridge processes so the harness can respawn them.
 - After upgrading client-side code, start a fresh harness session/reload the MCP bridge so long-lived sessions
   pick up the new bridge code. The hub upgrade itself is a service restart; state lives in SQLite.
-- `GET /healthz` is unauthenticated and returns `{"ok": true, "version": "2.6.1"}`; all `/v1/*` endpoints need
+- `GET /healthz` is unauthenticated and returns `{"ok": true, "version": "2.7.0"}`; all `/v1/*` endpoints need
   the bearer token.
 
 ### Artifacts, timings and limits
@@ -561,6 +570,13 @@ Sync excludes generated output, VCS metadata and secret files (`build`, `.gradle
 `.git`, `keystore`, `*.jks`, `local.properties`, and root-level `coverage/` unless that directory contains tracked source) but
 preserves nested source packages such as `feature/workshifts/coverage`. The tar fallback uses an explicit
 member list built with the same exclusions, so git status/diffs, rsync and tar agree.
+
+Add an optional repo-root `.dispatchignore` to exclude more paths from rsync, the tar fallback, and `tree_id`
+cache hashing. Rules are one pattern per line; blank lines and `#` comments are ignored; leading/trailing
+slashes are optional. A pattern without `/` matches a file or directory name at any depth (`.tool-debug/`,
+`*.log`); a pattern containing `/` matches from the repository root (`docs/generated`, `/root.tmp`).
+Patterns match per path segment with shell globs (no `!` negation or `**` recursion). Excluded paths do not
+affect cached results.
 
 Attempt log, finish, service-state, artifact, and local-fallback result/artifact requests carry the lease
 `generation`; public job responses include it too. Stale or mismatched generations are rejected with HTTP

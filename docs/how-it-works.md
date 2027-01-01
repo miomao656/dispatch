@@ -112,8 +112,10 @@ sequenceDiagram
   worker's `workspace_root`; the hub never carries source. Sync excludes generated/VCS/secret paths
   (`build`, `.gradle`, `.gradle-user`, `node_modules`, `.git`, `keystore`, `*.jks`, `local.properties`, and root-level
   `coverage/` unless it contains tracked source), while nested source packages such as
-  `feature/workshifts/coverage` are kept. The tar fallback uses the same explicit member filter, and
-  `tree_id` hashes staged changes plus untracked (including ignored) files that sync will copy.
+  `feature/workshifts/coverage` are kept. A repo-root `.dispatchignore` adds user patterns consistently to
+  rsync, the tar fallback and `tree_id` (name patterns match at any depth; patterns with `/` match from the
+  root; no negation or `**` recursion). `tree_id` hashes staged changes plus untracked (including ignored)
+  files that sync will copy, while excluded tracked changes are ignored for cache identity.
 - **Two caches.** The hub's result cache keys a full job identity (tree, command, image, needs, env, services,
   install, caches, CPU/memory) and replays successful logs immediately. Worker caches are directories under
   `cache_root` mounted into the job (Docker) or symlinked into it (native); Gradle projects get a `.gradle-user`

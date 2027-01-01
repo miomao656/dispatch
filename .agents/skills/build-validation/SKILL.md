@@ -83,6 +83,9 @@ Android `ghcr.io/cirruslabs/android-sdk:36`, or optional API-37 image `dispatch-
 ## Rules
 
 - Never sync or embed secrets: signing keystores and `local.properties` are excluded by the client.
+- Exclude large non-build paths (agent debug folders, generated reports, logs) with a repo-root
+  `.dispatchignore` (one glob per line; no-slash patterns match at any depth, patterns with `/` match from
+  the repo root). It applies to rsync, tar sync and `tree_id`, so excluded changes do not bust the cache.
 - Long jobs are fine: workers renew their lease on every heartbeat (60 s TTL), so a 15-minute build will not be
   requeued.
 - One running job per `(host, repo)` — a second job of the same repo queues until the first finishes.

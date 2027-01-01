@@ -454,6 +454,73 @@ def test_sync_tree_excludes_git_metadata(monkeypatch, tmp_path):
     assert ".git" not in members and ".git/config" not in members
 
 
+def test_dispatchignore_excludes_sync_tar_and_tree_id(monkeypatch, tmp_path):
+    src = tmp_path / "repo"
+    src.mkdir()
+    (src / ".dispatchignore").write_text(
+        "# local tool output\n\n.tool-debug/\ndocs/gen\n/root.tmp\n*.log\n")
+
+    def git(*args):
+        subprocess.run(["git", "-C", str(src)] + list(args), check=True,
+                       capture_output=True, text=True)
+
+    git("init", "-q")
+    git("config", "user.email", "a@b.c")
+    git("config", "user.name", "a")
+    for rel, text in (
+        ("keep.txt", "keep"), ("docs/keep.txt", "docs keep"),
+        ("docs/gen/out.txt", "generated tracked"),
+        (".tool-debug/state.bin", "tool state"), ("root.tmp", "root temp"),
+        ("logs/a.log", "log line"),
+    ):
+        path = src / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    git("add", ".")
+    git("commit", "-qm", "init")
+    (src / "nested").mkdir()
+    (src / "nested" / "root.tmp").write_text("nested keep")
+
+    parts = set(runner_mod._sync_paths(str(src)))
+    assert {"keep.txt", "docs/keep.txt", "nested/root.tmp", ".dispatchignore"} <= parts
+    assert not {"docs/gen/out.txt", ".tool-debug/state.bin", "root.tmp", "logs/a.log"} & parts
+
+    baseline = cli.tree_id(str(src))
+    (src / "docs" / "gen" / "out.txt").write_text("changed generated tracked")
+    assert cli.tree_id(str(src)) == baseline
+    (src / ".tool-debug" / "state.bin").write_text("changed tool state")
+    assert cli.tree_id(str(src)) == baseline
+    (src / "nested" / "root.tmp").write_text("changed nested keep")
+    changed_nested = cli.tree_id(str(src))
+    assert changed_nested != baseline
+    (src / "keep.txt").write_text("changed keep")
+    assert cli.tree_id(str(src)) != changed_nested
+
+    fake, calls = _fake_subprocess()
+    monkeypatch.setattr(runner_mod.subprocess, "run", fake)
+    assert cli.sync_tree(str(src), "worker-c", "/ws/job") == "123 B"
+    rsync = next(c for c in calls if isinstance(c, list) and c[0] == "rsync")
+    pairs = list(zip(rsync, rsync[1:]))
+    for expected in (("--exclude", ".tool-debug"), ("--exclude", "/docs/gen"),
+                     ("--exclude", "/root.tmp"), ("--exclude", "*.log")):
+        assert expected in pairs, expected
+
+    seen = {}
+
+    def tar_fake(cmd, **kwargs):
+        seen.update(kwargs)
+        if isinstance(cmd, list) and cmd[0] == "ssh":
+            return SimpleNamespace(returncode=1 if "command -v rsync" in str(cmd) else 0)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(runner_mod.subprocess, "run", tar_fake)
+    assert cli.sync_tree(str(src), "worker-c", "/ws/job") == "tar stream"
+    members = seen["input"].split("\0")[:-1]
+    assert "keep.txt" in members and "nested/root.tmp" in members
+    assert not any(member.startswith(("docs/gen/", ".tool-debug/", "logs/"))
+                   or member == "root.tmp" for member in members)
+
+
 @pytest.mark.skipif(not shutil.which("tar"), reason="tar is not installed")
 def test_tar_member_list_roundtrip_preserves_nested_coverage(tmp_path):
     src = tmp_path / "src"
