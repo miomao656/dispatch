@@ -5,6 +5,7 @@ and returns the final job (including its log).
 """
 import hashlib
 import base64
+import contextlib
 import fnmatch
 import os
 import platform
@@ -254,6 +255,37 @@ def _release_local_slot(handle):
         pass
 
 
+@contextlib.contextmanager
+def sync_job_lock(job_id, timeout=3600.0, poll=0.2):
+    """Serialize sync + ready for one job across local clients (sync-agent/CLI)."""
+    if fcntl is None:  # pragma: no cover - Windows
+        yield
+        return
+    root = os.environ.get("DISPATCH_SYNC_LOCK_DIR") or tempfile.gettempdir()
+    os.makedirs(root, exist_ok=True)
+    digest = hashlib.sha256(str(job_id).encode("utf-8")).hexdigest()[:32]
+    path = os.path.join(root, "dispatch-sync-%s.lock" % digest)
+    deadline = time.time() + max(0.0, float(timeout))
+    while True:
+        handle = open(path, "a+")
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except OSError:
+            handle.close()
+            if time.time() >= deadline:
+                raise TimeoutError("timed out waiting for sync lock for %s" % job_id)
+            time.sleep(poll)
+    try:
+        yield
+    finally:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+            handle.close()
+        except OSError:  # pragma: no cover - defensive
+            pass
+
+
 def _post_local_result(http, job, result):
     body = dict(result)
     body["generation"] = job.get("generation") or 1
@@ -395,11 +427,17 @@ def run_job(http, repo, cmd, image, needs=(), where="auto", caches=(), timeout=6
         if state == "pending_sync":
             placement = job.get("host") or placement
             target = job.get("ssh_host") or job.get("host") or host
-            (sync or sync_tree)(repo, target, job["workspace"])
-            http("POST", "/v1/jobs/%s/ready" % job["id"],
-                 {"workspace": job["workspace"]})
+            with sync_job_lock(job["id"]):
+                code, latest = http("GET", "/v1/jobs/" + job["id"])
+                if code == 200 and isinstance(latest, dict):
+                    job = latest
+                if job.get("state") == "pending_sync":
+                    (sync or sync_tree)(repo, target, job["workspace"])
+                    http("POST", "/v1/jobs/%s/ready" % job["id"],
+                         {"workspace": job["workspace"]})
+                    if not blocking:
+                        _, job = http("GET", "/v1/jobs/" + job["id"])
             if not blocking:
-                _, job = http("GET", "/v1/jobs/" + job["id"])
                 job["_placement"] = job.get("host") or placement
                 return job, status
         remaining = deadline - clock()

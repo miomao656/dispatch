@@ -46,6 +46,8 @@ working-tree sync for large repositories.
 2.7.0 adds optional repo-root `.dispatchignore` patterns for user-configurable sync/cache exclusions
 (rsync, tar fallback, `tree_id`) and a faster elapsed-sort path that ranks metadata before fetching the
 selected job logs (plus fast pre-checks in failure diagnosis). These are additive.
+2.7.1 serializes host-local sync clients per job with a lock and a state re-check, preventing concurrent
+`sync-agent` and inline `run`/`prepare`/`retry` rsyncs from colliding in one workspace.
 
 ## Not part of the compatibility promise
 
@@ -74,3 +76,4 @@ minor releases add backward-compatible behavior, and major releases may change s
 | 2.5.x | Build-plan `install` for root dependency installation baked into a cached worker image (`dispatch-deps:<hash>`). |
 | 2.6.x | Failure hints/retry fixes, plan-aware run/preflight/prepare/init/watch/sync-agent, worker inventory/doctor checks, dashboard New job/notifications/a11y, derived-image TTL/LRU. |
 | 2.7.0 | Optional `.dispatchignore` sync/cache exclusions; faster elapsed sort and failure diagnosis. |
+| 2.7.1 | Per-job sync lock between `sync-agent` and inline run/prepare/retry clients. |

@@ -38,6 +38,7 @@ def test_client_platform_mapping(monkeypatch, system, expected):
 def test_blocking_false_syncs_pending_job_then_returns_ready():
     calls = []
     synced = []
+    state = {"value": "pending_sync"}
 
     def http(method, path, body=None):
         calls.append((method, path, body))
@@ -45,9 +46,11 @@ def test_blocking_false_syncs_pending_job_then_returns_ready():
             return 202, {"id": "bld-1", "state": "pending_sync", "host": "worker-c",
                          "workspace": "/w"}
         if method == "POST" and path == "/v1/jobs/bld-1/ready":
+            state["value"] = "ready"
             return 202, {"state": "ready"}
         if method == "GET" and path == "/v1/jobs/bld-1":
-            return 200, {"id": "bld-1", "state": "ready", "host": "worker-c"}
+            return 200, {"id": "bld-1", "state": state["value"], "host": "worker-c",
+                         "workspace": "/w"}
         raise AssertionError((method, path))
 
     job, status = runner.run_job(

@@ -575,18 +575,22 @@ def test_run_local_failure_exit_code():
 def test_run_remote_job_syncs_then_waits(monkeypatch):
     client = FakeClient([(202, {"id": "bld-1", "state": "pending_sync", "host": "worker-c",
                                 "workspace": "/ws/bld-1", "cache_hit": False}),
+                         (200, {"id": "bld-1", "state": "pending_sync", "host": "worker-c",
+                                "workspace": "/ws/bld-1"}),
                          (200, {})])
     monkeypatch.setattr(cli, "sync_tree", lambda src, host, ws: "rsync")
     monkeypatch.setattr(cli, "_wait", lambda client_, job_id, timeout: {
         "id": job_id, "state": "done", "exit_code": 0, "cache_hit": False,
         "attempts": 0, "logs": "ok"})
     assert cli.cmd_run(run_args(), client) == 0
-    assert client.calls[1][1].endswith("/ready")
+    assert client.calls[2][1].endswith("/ready")
 
 
 def test_run_passes_host_constraint_and_syncs_to_placed_host(monkeypatch):
     client = FakeClient([(202, {"id": "bld-1", "state": "pending_sync", "host": "worker-c",
                                 "workspace": "/ws/bld-1", "cache_hit": False}),
+                         (200, {"id": "bld-1", "state": "pending_sync", "host": "worker-c",
+                                "workspace": "/ws/bld-1"}),
                          (200, {})])
     seen = {}
     monkeypatch.setattr(cli, "sync_tree",
@@ -603,6 +607,9 @@ def test_run_uses_host_ssh_target_for_sync(monkeypatch):
     client = FakeClient([(202, {"id": "bld-1", "state": "pending_sync", "host": "worker-b",
                                 "ssh_host": "user@worker-b.example.ts.net",
                                 "workspace": "/ws/bld-1", "cache_hit": False}),
+                         (200, {"id": "bld-1", "state": "pending_sync", "host": "worker-b",
+                                "ssh_host": "user@worker-b.example.ts.net",
+                                "workspace": "/ws/bld-1"}),
                          (200, {})])
     seen = {}
     monkeypatch.setattr(cli, "sync_tree",
@@ -763,7 +770,12 @@ def test_run_local_job_artifact_failure_is_logged(tmp_path):
 def test_run_follows_requeued_job_to_new_worker(monkeypatch):
     client = FakeClient([(202, {"id": "bld-1", "state": "pending_sync", "host": "worker-c",
                                 "workspace": "/ws/worker-c", "cache_hit": False}),
+                         (200, {"id": "bld-1", "state": "pending_sync", "host": "worker-c",
+                                "workspace": "/ws/worker-c"}),
                          (200, {}),
+                         (200, {"id": "bld-1", "state": "pending_sync", "host": "worker-a",
+                                "ssh_host": "user@worker-a",
+                                "workspace": "/ws/worker-a"}),
                          (200, {})])
     syncs, waits = [], []
     responses = [
@@ -785,6 +797,36 @@ def test_run_follows_requeued_job_to_new_worker(monkeypatch):
     assert syncs == [("worker-c", "/ws/worker-c"), ("user@worker-a", "/ws/worker-a")]
     assert len(waits) == 2
     assert sum(call[1].endswith("/ready") for call in client.calls) == 2
+
+
+def test_sync_job_lock_serializes_and_times_out(monkeypatch, tmp_path):
+    monkeypatch.setenv("DISPATCH_SYNC_LOCK_DIR", str(tmp_path))
+    with runner_mod.sync_job_lock("bld-lock", timeout=0.05, poll=0.01):
+        with pytest.raises(TimeoutError, match="sync lock"):
+            with runner_mod.sync_job_lock("bld-lock", timeout=0.02, poll=0.005):
+                pass
+        with runner_mod.sync_job_lock("bld-other", timeout=0.05, poll=0.01):
+            pass
+    with runner_mod.sync_job_lock("bld-lock", timeout=0.05, poll=0.01):
+        pass
+
+
+def test_run_skips_sync_when_another_client_already_marked_ready():
+    client = FakeClient([
+        (202, {"id": "bld-1", "state": "pending_sync", "host": "worker-c",
+               "workspace": "/ws/bld-1", "cache_hit": False}),
+        (200, {"id": "bld-1", "state": "running", "host": "worker-c",
+               "workspace": "/ws/bld-1"}),
+        (200, {"id": "bld-1", "state": "done", "exit_code": 0, "cache_hit": False,
+               "attempts": 0, "logs": "ok"}),
+    ])
+    syncs = []
+    job, status = runner_mod.run_job(
+        client, "/tmp/r", ["x"], "img",
+        sync=lambda *a: syncs.append(a), tree=lambda repo: "t")
+    assert status == 202 and job["state"] == "done"
+    assert syncs == []
+    assert not any(call[1].endswith("/ready") for call in client.calls)
 
 
 def test_wait_job_stops_on_requeue_or_local():

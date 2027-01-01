@@ -295,6 +295,7 @@ def test_retry_syncs_local_checkout_and_waits(tmp_path, capsys):
     client = FakeClient([
         (200, job),
         (200, pending),
+        (200, pending),
         (200, ready),
     ])
     synced = []
@@ -320,7 +321,7 @@ def test_retry_syncs_local_checkout_and_waits(tmp_path, capsys):
     assert cli.cmd_retry(args, bad, sync=sync, clock=lambda: 0, sleep=sleep) == 1
     assert "gone" in capsys.readouterr().err
     # Sync error.
-    bad_sync = FakeClient([(200, job), (200, pending)])
+    bad_sync = FakeClient([(200, job), (200, pending), (200, pending)])
     assert cli.cmd_retry(args, bad_sync, sync=lambda *a: (_ for _ in ()).throw(OSError("ssh")),
                          clock=lambda: 0, sleep=sleep) == 1
     assert "sync failed: ssh" in capsys.readouterr().err
@@ -373,9 +374,14 @@ def test_sync_agent_paths(tmp_path, capsys):
     ]
 
     def http(method, path, body=None):
-        if method == "GET":
-            assert path == "/v1/jobs?state=pending_sync"
+        if method == "GET" and path == "/v1/jobs?state=pending_sync":
             return 200, {"jobs": jobs}
+        if method == "GET" and path.startswith("/v1/jobs/"):
+            job_id = path.rsplit("/", 1)[-1]
+            for job in jobs:
+                if isinstance(job, dict) and job.get("id") == job_id:
+                    return 200, dict(job, state="pending_sync")
+            return 404, {"error": "unknown job"}
         if path.endswith("/bld-1/ready"):
             assert body == {"workspace": "/ws/1"}
             return 200, {"id": "bld-1", "state": "ready"}
@@ -413,13 +419,62 @@ def test_sync_agent_paths(tmp_path, capsys):
 
     # Failure backoff skips retries inside the 30 s window.
     calls = []
-    replies = iter([(200, {"jobs": [jobs[4]]}), (200, {"jobs": [jobs[4]]})])
+    replies = iter([(200, {"jobs": [jobs[4]]}),
+                    (200, dict(jobs[4], state="pending_sync")),
+                    (200, {"jobs": [jobs[4]]})])
     assert cli.cmd_sync_agent(
         SimpleNamespace(root=[], interval=1.0, once=False),
         lambda method, path, body=None: next(replies),
         sync=lambda *a: calls.append(a) or (_ for _ in ()).throw(OSError("down")),
         clock=lambda: 100.0, sleep=lambda s: None, max_cycles=2) == 0
     assert len(calls) == 1
+
+
+def test_retry_skips_sync_when_job_left_pending_and_reports_refresh_error(tmp_path, capsys):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    pending = {"id": "bld-1", "state": "pending_sync", "repo_path": str(repo),
+               "host": "worker", "workspace": "/ws/bld-1"}
+    ready = dict(pending, state="ready")
+    args = SimpleNamespace(target="bld-1", install=None, fix=False, no_sync=False, wait=False)
+    synced = []
+    client = FakeClient([(200, pending), (200, ready)])
+    assert cli.cmd_retry(args, client, sync=lambda *a: synced.append(a),
+                         clock=lambda: 0, sleep=lambda s: None) == 0
+    assert synced == []
+    assert json.loads(capsys.readouterr().out)["state"] == "ready"
+    bad = FakeClient([(200, pending), (500, {"error": "gone"})])
+    assert cli.cmd_retry(args, bad, sync=lambda *a: synced.append(a),
+                         clock=lambda: 0, sleep=lambda s: None) == 1
+    assert synced == [] and "gone" in capsys.readouterr().err
+
+
+def test_sync_agent_skips_job_that_left_pending_and_reports_refresh_error(tmp_path, capsys):
+    root = tmp_path / "root"
+    repo = root / "repo"
+    repo.mkdir(parents=True)
+    jobs = [
+        {"id": "bld-gone", "state": "pending_sync", "repo_path": str(repo),
+         "host": "worker", "workspace": "/ws/g"},
+        {"id": "bld-ready", "state": "pending_sync", "repo_path": str(repo),
+         "host": "worker", "workspace": "/ws/r"},
+    ]
+
+    def http(method, path, body=None):
+        if path == "/v1/jobs?state=pending_sync":
+            return 200, {"jobs": jobs}
+        if path == "/v1/jobs/bld-gone":
+            return 500, {"error": "gone"}
+        if path == "/v1/jobs/bld-ready":
+            return 200, {"id": "bld-ready", "state": "ready"}
+        raise AssertionError((method, path, body))
+
+    synced = []
+    assert cli.cmd_sync_agent(
+        SimpleNamespace(root=[str(root)], interval=0.5, once=True),
+        http, sync=lambda *a: synced.append(a)) == 0
+    assert synced == []
+    assert "bld-gone: job refresh failed: gone" in capsys.readouterr().err
 
 
 def test_init_command_and_main_dispatch(tmp_path, capsys):

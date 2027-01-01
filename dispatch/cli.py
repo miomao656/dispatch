@@ -11,7 +11,7 @@ import urllib.request
 
 from . import __version__, preflight, runner
 from . import profile
-from .runner import EXCLUDES, sync_tree, tree_id  # re-exported for callers/tests
+from .runner import EXCLUDES, sync_job_lock, sync_tree, tree_id  # re-exported for callers/tests
 
 TERMINAL_STATES = ("done", "failed", "cancelled")
 
@@ -466,16 +466,24 @@ def cmd_retry(args, client, sync=None, wait_fn=None, clock=time.time,
                 return 1
         if current.get("state") == "pending_sync":
             try:
-                (sync or sync_tree)(local_repo,
-                                    current.get("ssh_host") or current.get("host"),
-                                    current["workspace"])
+                with sync_job_lock(job_id):
+                    code, latest = client("GET", "/v1/jobs/" + job_id)
+                    if code != 200 or not isinstance(latest, dict):
+                        print(json.dumps(latest) if isinstance(latest, dict) else str(latest),
+                              file=sys.stderr)
+                        return 1
+                    current = latest
+                    if current.get("state") == "pending_sync":
+                        (sync or sync_tree)(local_repo,
+                                            current.get("ssh_host") or current.get("host"),
+                                            current["workspace"])
+                        code, ready = client("POST", "/v1/jobs/%s/ready" % job_id,
+                                             {"workspace": current["workspace"]})
+                        if code == 200 and isinstance(ready, dict):
+                            current = ready
             except Exception as exc:
                 print("sync failed: %s" % exc, file=sys.stderr)
                 return 1
-            code, ready = client("POST", "/v1/jobs/%s/ready" % job_id,
-                                 {"workspace": current["workspace"]})
-            if code == 200 and isinstance(ready, dict):
-                current = ready
     if getattr(args, "wait", False):
         current = (wait_fn or _wait)(client, job_id, 3600)
     elif current.get("state") in ("queued", "pending_sync") and not should_sync:
@@ -526,13 +534,24 @@ def cmd_sync_agent(args, http, sync=None, clock=time.time, sleep=time.sleep,
             if previous and now - previous[0] < 30:
                 continue
             try:
-                sync_fn(real, host, workspace)
-                ready_code, ready_body = http(
-                    "POST", "/v1/jobs/%s/ready" % job_id, {"workspace": workspace})
-                if ready_code != 200:
-                    detail = (ready_body.get("error") if isinstance(ready_body, dict)
-                              else ready_body)
-                    raise RuntimeError("ready failed: %s" % detail)
+                with sync_job_lock(job_id):
+                    code, current = http("GET", "/v1/jobs/" + job_id)
+                    if code != 200 or not isinstance(current, dict):
+                        detail = (current.get("error") if isinstance(current, dict)
+                                  else current)
+                        raise RuntimeError("job refresh failed: %s" % detail)
+                    if current.get("state") != "pending_sync":
+                        failed.pop(job_id, None)
+                        continue
+                    sync_fn(real, current.get("ssh_host") or current.get("host") or host,
+                            current.get("workspace") or workspace)
+                    ready_code, ready_body = http(
+                        "POST", "/v1/jobs/%s/ready" % job_id,
+                        {"workspace": current.get("workspace") or workspace})
+                    if ready_code != 200:
+                        detail = (ready_body.get("error") if isinstance(ready_body, dict)
+                                  else ready_body)
+                        raise RuntimeError("ready failed: %s" % detail)
                 failed.pop(job_id, None)
             except Exception as exc:
                 failed[job_id] = (now, str(exc))

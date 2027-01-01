@@ -4,6 +4,19 @@ All notable user-visible changes are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and releases use
 [Semantic Versioning](https://semver.org/).
 
+## [2.7.1] — 2027-01-01
+
+### Fixed
+
+- Concurrent syncers on one host (`dispatch sync-agent` plus inline `dispatch run` / `prepare` / `retry`)
+  now serialize per job with a host-local lock and re-check the job state under that lock before syncing.
+  This prevents two rsyncs from writing to the same workspace (receiver `mkstemp`/rename
+  `No such file or directory` errors) and avoids duplicate `ready` attempts after another client finished.
+
+### Changed
+
+- Docs updated for 2.7.1 (93 use cases).
+
 ## [2.7.0] — 2027-01-01
 
 ### Added

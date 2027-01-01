@@ -116,6 +116,9 @@ sequenceDiagram
   rsync, the tar fallback and `tree_id` (name patterns match at any depth; patterns with `/` match from the
   root; no negation or `**` recursion). `tree_id` hashes staged changes plus untracked (including ignored)
   files that sync will copy, while excluded tracked changes are ignored for cache identity.
+- **One syncer per job.** Local clients (`sync-agent`, inline `run`/`prepare`/`retry`) take a host-local
+  per-job lock, re-check that the job is still `pending_sync`, then sync and mark it `ready` under that
+  lock. Concurrent clients wait and skip the sync if another already advanced the job.
 - **Two caches.** The hub's result cache keys a full job identity (tree, command, image, needs, env, services,
   install, caches, CPU/memory) and replays successful logs immediately. Worker caches are directories under
   `cache_root` mounted into the job (Docker) or symlinked into it (native); Gradle projects get a `.gradle-user`

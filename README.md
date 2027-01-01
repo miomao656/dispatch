@@ -46,7 +46,7 @@ You need the hub URL and a client token. With the bootstrap wrappers, configurat
 `~/.config/dispatch/client.env`:
 
 ```bash
-./bootstrap.sh client                 # or: uv tool install "git+https://github.com/miomao656/dispatch@v2.7.0"
+./bootstrap.sh client                 # or: uv tool install "git+https://github.com/miomao656/dispatch@v2.7.1"
 dispatch doctor                       # local + hub versions match, no stale MCP bridges
 dispatch hosts                        # live workers say "ready"; stopped ones are "stale"
 dispatch run --repo ~/projects/my-app --image python:3.14-slim -- 'python3 -m pytest -q'
@@ -473,7 +473,7 @@ fails it.
   `dispatch doctor --fix` terminates stale bridge processes so the harness can respawn them.
 - After upgrading client-side code, start a fresh harness session/reload the MCP bridge so long-lived sessions
   pick up the new bridge code. The hub upgrade itself is a service restart; state lives in SQLite.
-- `GET /healthz` is unauthenticated and returns `{"ok": true, "version": "2.7.0"}`; all `/v1/*` endpoints need
+- `GET /healthz` is unauthenticated and returns `{"ok": true, "version": "2.7.1"}`; all `/v1/*` endpoints need
   the bearer token.
 
 ### Artifacts, timings and limits
@@ -577,6 +577,10 @@ slashes are optional. A pattern without `/` matches a file or directory name at 
 `*.log`); a pattern containing `/` matches from the repository root (`docs/generated`, `/root.tmp`).
 Patterns match per path segment with shell globs (no `!` negation or `**` recursion). Excluded paths do not
 affect cached results.
+
+Sync-agent and inline sync clients (`dispatch run`, `prepare`, `retry`) on the same host serialize on a
+per-job lock and re-check the job state under that lock, so they never run two rsyncs against one workspace
+or post a stale `ready` transition.
 
 Attempt log, finish, service-state, artifact, and local-fallback result/artifact requests carry the lease
 `generation`; public job responses include it too. Stale or mismatched generations are rejected with HTTP
