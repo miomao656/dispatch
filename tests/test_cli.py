@@ -426,7 +426,7 @@ def test_sync_tree_preserves_nested_coverage_source(monkeypatch, tmp_path):
     assert "build/out.txt" not in members and "build" not in members
 
 
-def test_sync_tree_excludes_git_metadata(monkeypatch, tmp_path):
+def test_sync_tree_includes_git_metadata_by_default_and_can_opt_out(monkeypatch, tmp_path):
     src = tmp_path / "repo"
     (src / ".git").mkdir(parents=True)
     (src / ".git" / "config").write_text("secret-ish")
@@ -437,7 +437,7 @@ def test_sync_tree_excludes_git_metadata(monkeypatch, tmp_path):
     monkeypatch.setattr(runner_mod.subprocess, "run", fake)
     assert cli.sync_tree(str(src), "worker-c", "/ws/job") == "123 B"
     rsync = next(c for c in calls if isinstance(c, list) and c[0] == "rsync")
-    assert ("--exclude", ".git") in list(zip(rsync, rsync[1:]))
+    assert ("--exclude", ".git") not in list(zip(rsync, rsync[1:]))
 
     seen = {}
 
@@ -451,7 +451,185 @@ def test_sync_tree_excludes_git_metadata(monkeypatch, tmp_path):
     assert cli.sync_tree(str(src), "worker-c", "/ws/job") == "tar stream"
     members = seen["input"].split("\0")[:-1]
     assert "main.py" in members and ".gitignore" in members
+    assert ".git" in members and ".git/config" in members
+
+    # Repos that do not need git metadata can still opt out.
+    (src / ".dispatchignore").write_text(".git\n")
+    fake, calls = _fake_subprocess()
+    monkeypatch.setattr(runner_mod.subprocess, "run", fake)
+    assert cli.sync_tree(str(src), "worker-c", "/ws/job") == "123 B"
+    rsync = next(c for c in calls if isinstance(c, list) and c[0] == "rsync")
+    assert ("--exclude", ".git") in list(zip(rsync, rsync[1:]))
+
+    seen = {}
+
+    def opt_out_tar(cmd, **kwargs):
+        seen.update(kwargs)
+        if isinstance(cmd, list) and cmd[0] == "ssh":
+            return SimpleNamespace(returncode=1 if "command -v rsync" in str(cmd) else 0)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(runner_mod.subprocess, "run", opt_out_tar)
+    assert cli.sync_tree(str(src), "worker-c", "/ws/job") == "tar stream"
+    members = seen["input"].split("\0")[:-1]
     assert ".git" not in members and ".git/config" not in members
+
+
+def _make_linked_worktree(tmp_path):
+    main = tmp_path / "main"
+    main.mkdir()
+
+    def git(*args):
+        subprocess.run(["git", "-C", str(main)] + list(args), check=True,
+                       capture_output=True, text=True)
+
+    git("init", "-q")
+    git("config", "user.email", "a@b.c")
+    git("config", "user.name", "a")
+    (main / "a.txt").write_text("main\n")
+    git("add", "a.txt")
+    git("commit", "-qm", "init")
+    wt = tmp_path / "wt"
+    git("worktree", "add", "-q", "-b", "feature", str(wt))
+    (wt / "a.txt").write_text("worktree\n")
+    subprocess.run(["git", "-C", str(wt), "add", "a.txt"], check=True)
+    subprocess.run(["git", "-C", str(wt), "commit", "-qm", "worktree change"], check=True)
+    return main, wt
+
+
+def test_linked_worktree_gitdir_materialized_and_synced(monkeypatch, tmp_path):
+    main, wt = _make_linked_worktree(tmp_path)
+    stage = runner_mod._materialize_worktree_gitdir(str(wt))
+    assert stage and os.path.isdir(os.path.join(stage, ".git"))
+    gitdir = os.path.join(stage, ".git")
+    assert not os.path.exists(os.path.join(gitdir, "commondir"))
+    assert not os.path.exists(os.path.join(gitdir, "gitdir"))
+    expected = subprocess.check_output(["git", "-C", str(wt), "rev-parse", "HEAD"],
+                                       text=True).strip()
+    actual = subprocess.check_output(
+        ["git", "--git-dir=" + gitdir, "rev-parse", "HEAD"], text=True).strip()
+    assert actual == expected
+    files = subprocess.check_output(
+        ["git", "--git-dir=" + gitdir, "ls-files"], text=True)
+    assert "a.txt" in files
+    subprocess.run(["git", "--git-dir=" + gitdir, "log", "--oneline", "-1"],
+                   check=True, capture_output=True)
+    shutil.rmtree(stage)
+
+    fake, calls = _fake_subprocess()
+    monkeypatch.setattr(runner_mod.subprocess, "run", fake)
+    assert cli.sync_tree(str(wt), "worker-c", "/ws/job") == "123 B"
+    rsyncs = [c for c in calls if isinstance(c, list) and c[0] == "rsync"]
+    assert len(rsyncs) == 2
+    assert ("--exclude", "/.git") in list(zip(rsyncs[0], rsyncs[0][1:]))
+    assert rsyncs[1][-2].endswith("/.git/") and rsyncs[1][-1] == "worker-c:/ws/job/.git/"
+    ssh_calls = [c for c in calls if isinstance(c, list) and c[0] == "ssh"]
+    assert any("rm -rf -- /ws/job/.git && mkdir -p /ws/job/.git" in str(c) for c in ssh_calls)
+
+    seen = {"cmds": [], "inputs": []}
+
+    def tar_fake(cmd, **kwargs):
+        if isinstance(cmd, list) and cmd[0] == "ssh":
+            return SimpleNamespace(returncode=1 if "command -v rsync" in str(cmd) else 0)
+        if isinstance(cmd, str) and cmd.startswith("tar"):
+            seen["cmds"].append(cmd)
+            if kwargs.get("input") is not None:
+                seen["inputs"].append(kwargs["input"])
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(runner_mod.subprocess, "run", tar_fake)
+    assert cli.sync_tree(str(wt), "worker-c", "/ws/job") == "tar stream"
+    assert len(seen["cmds"]) == 2
+    assert ".git | ssh worker-c" in seen["cmds"][1]
+    source_members = seen["inputs"][0].split("\0")[:-1]
+    assert "a.txt" in source_members and ".git" not in source_members
+
+
+def test_materialize_worktree_gitdir_edge_cases(monkeypatch, tmp_path):
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    assert runner_mod._materialize_worktree_gitdir(str(plain)) is None
+    (plain / ".git").mkdir()
+    assert runner_mod._materialize_worktree_gitdir(str(plain)) is None
+
+    bad = tmp_path / "bad"
+    bad.mkdir()
+    (bad / ".git").write_text("not a gitdir\n")
+    assert runner_mod._materialize_worktree_gitdir(str(bad)) is None
+
+    missing = tmp_path / "missing"
+    missing.mkdir()
+    (missing / ".git").write_text("gitdir: ./nope\n")
+    assert runner_mod._materialize_worktree_gitdir(str(missing)) is None
+
+    unread = tmp_path / "unread"
+    unread.mkdir()
+    (unread / ".git").write_text("gitdir: ./whatever\n")
+    real_open = open
+
+    def deny(path, *args, **kwargs):
+        if str(path).endswith(".git"):
+            raise OSError("denied")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(runner_mod, "open", deny, raising=False)
+    assert runner_mod._materialize_worktree_gitdir(str(unread)) is None
+    monkeypatch.delattr(runner_mod, "open")
+
+    synth = tmp_path / "synth"
+    synth.mkdir()
+    real_gitdir = synth / "realgit"
+    real_gitdir.mkdir()
+    (real_gitdir / "HEAD").write_text("ref: refs/heads/x\n")
+    (synth / ".git").write_text("gitdir: realgit\n")
+    stage = runner_mod._materialize_worktree_gitdir(str(synth))
+    assert stage
+    with open(os.path.join(stage, ".git", "HEAD")) as handle:
+        assert handle.read() == "ref: refs/heads/x\n"
+    assert not os.path.exists(os.path.join(stage, ".git", "commondir"))
+    shutil.rmtree(stage)
+
+
+def test_copy_git_entry_falls_back_to_copy(monkeypatch, tmp_path):
+    source = tmp_path / "source"
+    dest = tmp_path / "dest"
+    source.write_text("data")
+
+    def boom(*args, **kwargs):
+        raise OSError("hardlinks unavailable")
+
+    monkeypatch.setattr(runner_mod.os, "link", boom)
+    runner_mod._copy_git_entry(str(source), str(dest))
+    assert dest.read_text() == "data"
+
+
+def test_linked_worktree_git_metadata_sync_failures(monkeypatch, tmp_path):
+    main, wt = _make_linked_worktree(tmp_path)
+
+    def rsync_fail(cmd, **kwargs):
+        if isinstance(cmd, list) and cmd[0] == "rsync" and "worker-c:/ws/job/.git/" in cmd:
+            return SimpleNamespace(returncode=1, stdout="", stderr="metadata rsync boom")
+        if isinstance(cmd, list) and cmd[0] == "ssh":
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if isinstance(cmd, list) and cmd[0] == "rsync":
+            return SimpleNamespace(returncode=0,
+                                   stdout="Total transferred file size: 1 B\n", stderr="")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(runner_mod.subprocess, "run", rsync_fail)
+    with pytest.raises(RuntimeError, match="metadata rsync boom"):
+        cli.sync_tree(str(wt), "worker-c", "/ws/job")
+
+    def tar_fail(cmd, **kwargs):
+        if isinstance(cmd, list) and cmd[0] == "ssh":
+            return SimpleNamespace(returncode=1 if "command -v rsync" in str(cmd) else 0)
+        if isinstance(cmd, str) and ".git | ssh" in cmd:
+            return SimpleNamespace(returncode=1, stdout="", stderr="git tar boom")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(runner_mod.subprocess, "run", tar_fail)
+    with pytest.raises(RuntimeError, match="git tar boom"):
+        cli.sync_tree(str(wt), "worker-c", "/ws/job")
 
 
 def test_dispatchignore_excludes_sync_tar_and_tree_id(monkeypatch, tmp_path):

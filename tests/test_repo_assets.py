@@ -56,14 +56,16 @@ def test_version_241_and_followup_docs():
 
     from dispatch import __version__
 
-    assert __version__ == "2.7.1"
-    assert 'version = "2.7.1"' in (ROOT / "pyproject.toml").read_text()
+    assert __version__ == "2.7.2"
+    assert 'version = "2.7.2"' in (ROOT / "pyproject.toml").read_text()
     readme = (ROOT / "README.md").read_text()
     use_cases = (ROOT / "USE-CASES.md").read_text()
     changelog = (ROOT / "CHANGELOG.md").read_text()
-    assert ("93 use cases" in readme and "## [2.7.1]" in changelog and "## [2.7.0]" in changelog
+    assert ("93 use cases" in readme and "## [2.7.2]" in changelog
+            and "## [2.7.1]" in changelog and "## [2.7.0]" in changelog
             and "## [2.6.1]" in changelog and "## [2.6.0]" in changelog)
     assert ".dispatchignore" in readme
+    assert "linked worktree" in readme
     for needle in ("service_health_interval", "preflight", "ack_cancel", "--service",
                    "dispatch_jobs_with_services", "memory_mb", "generation"):
         assert needle in readme, needle
@@ -100,7 +102,7 @@ def test_android_sdk37_image_and_docs_consistency():
     assert "dispatch-android-sdk:37" in readme and "93 use cases" in readme
     assert "Dockerfile.android-sdk37" in deploy and "dispatch-android-sdk:37" in deploy
     assert "../README.md#hosts-ssh-and-native-workers" in deploy
-    assert "v2.7.1" in onboarding and '"version": "2.7.1"' in onboarding
+    assert "v2.7.2" in onboarding and '"version": "2.7.2"' in onboarding
     assert "dispatch doctor" in onboarding and "dispatch doctor" in readme
     assert "latest 2.x" in security
     assert "stable in 2.x" in contributing

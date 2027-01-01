@@ -20,7 +20,7 @@ You need the hub URL (`http://hub.example:8129`) and a **client token** (ask the
 
 ```sh
 # 1. install the client CLI + MCP bridge (pick one)
-uv tool install "git+https://github.com/miomao656/dispatch@v2.7.1"
+uv tool install "git+https://github.com/miomao656/dispatch@v2.7.2"
 # or from a checkout:  ./bootstrap.sh client
 
 # 2. point it at the hub
@@ -104,8 +104,8 @@ See [How dispatch works](docs/how-it-works.md) for placement and lifecycle diagr
 
 | Check | Expected |
 |---|---|
-| `curl -s $DISPATCH_URL/healthz` | `{"ok": true, "version": "2.7.1"}` |
-| `dispatch --version` / `dispatch-mcp --version` | `2.7.1` |
+| `curl -s $DISPATCH_URL/healthz` | `{"ok": true, "version": "2.7.2"}` |
+| `dispatch --version` / `dispatch-mcp --version` | `2.7.2` |
 | `dispatch doctor` | exit 0; `hub_matches: true`; `stale_bridges: []`; no `worker_warnings` |
 | `dispatch hosts` | live workers `ready`; a stopped worker is `stale` (not eligible) |
 | First job | `exit=0 state=done`, log readable with `dispatch logs`, `cache_hit=False` |

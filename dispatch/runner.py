@@ -9,6 +9,7 @@ import contextlib
 import fnmatch
 import os
 import platform
+import shutil
 import shlex
 import subprocess
 import tempfile
@@ -21,7 +22,7 @@ try:
 except ImportError:  # pragma: no cover - macOS/Linux have fcntl
     fcntl = None
 
-EXCLUDES = ["node_modules", "target", "build", ".dart_tool", ".gradle", ".venv", ".git",
+EXCLUDES = ["node_modules", "target", "build", ".dart_tool", ".gradle", ".venv",
             "__pycache__", "Pods", ".home", ".cargo", ".cache", ".npm", "dist",
             ".gradle-user", "keystore", "*.keystore", "*.jks", "local.properties"]
 ROOT_EXCLUDES = ["coverage"]
@@ -81,6 +82,65 @@ def _user_git_excludes(patterns):
             base = ":(exclude,glob)**/" + pattern
         specs.extend([base, base + "/**"])
     return specs
+
+
+def _copy_git_entry(source, dest):
+    """Hardlink or copy one git metadata entry into a standalone git dir."""
+    if os.path.isdir(source) and not os.path.islink(source):
+        os.makedirs(dest, exist_ok=True)
+        for entry in os.scandir(source):
+            _copy_git_entry(entry.path, os.path.join(dest, entry.name))
+        return
+    if os.path.lexists(dest):
+        os.unlink(dest)
+    try:
+        os.link(source, dest)
+    except OSError:
+        shutil.copy2(source, dest)
+
+
+def _materialize_worktree_gitdir(src):
+    """Build a standalone temporary git dir for a linked worktree checkout.
+
+    A linked worktree's ``.git`` is only a pointer to the main repository's
+    worktree metadata, which does not exist on the worker. Materialize the
+    common object/ref store plus the worktree's own HEAD/index so git-aware
+    validators work remotely. Returns the temp root containing ``.git``.
+    """
+    dotgit = os.path.join(src, ".git")
+    if not os.path.isfile(dotgit):
+        return None
+    try:
+        with open(dotgit, encoding="utf-8") as handle:
+            text = handle.read().strip()
+    except OSError:
+        return None
+    if not text.startswith("gitdir:"):
+        return None
+    gitdir = text.split(":", 1)[1].strip()
+    if not os.path.isabs(gitdir):
+        gitdir = os.path.join(src, gitdir)
+    gitdir = os.path.realpath(gitdir)
+    if not os.path.isdir(gitdir):
+        return None
+    common = gitdir
+    try:
+        with open(os.path.join(gitdir, "commondir"), encoding="utf-8") as handle:
+            common = os.path.realpath(os.path.join(gitdir, handle.read().strip()))
+    except OSError:
+        pass
+    temp_root = tempfile.mkdtemp(prefix="dispatch-gitdir-")
+    target = os.path.join(temp_root, ".git")
+    os.makedirs(target)
+    for entry in os.scandir(common):
+        if entry.name == "worktrees":
+            continue
+        _copy_git_entry(entry.path, os.path.join(target, entry.name))
+    for entry in os.scandir(gitdir):
+        if entry.name in ("commondir", "gitdir"):
+            continue
+        _copy_git_entry(entry.path, os.path.join(target, entry.name))
+    return temp_root
 
 
 def _git(src, *args):
@@ -150,41 +210,85 @@ def tree_id(path):
     return digest.hexdigest()[:16]
 
 
+def _sync_git_rsync(stage, host, workspace):
+    """Push a materialized linked-worktree git dir to host:workspace/.git."""
+    target = workspace.rstrip("/") + "/.git"
+    subprocess.run(
+        ["ssh", host, "rm -rf -- %s && mkdir -p %s"
+         % (shlex.quote(target), shlex.quote(target))], check=True)
+    done = subprocess.run(
+        ["rsync", "-az", "--delete", "--no-owner", "--no-group", "-e", "ssh",
+         stage.rstrip("/") + "/.git/", "%s:%s/" % (host, target)],
+        capture_output=True, text=True)
+    if done.returncode != 0:
+        raise RuntimeError("sync failed: " + done.stderr[-400:])
+
+
+def _sync_git_tar(stage, host, workspace):
+    """Stream a materialized linked-worktree git dir as workspace/.git."""
+    target = workspace.rstrip("/") + "/.git"
+    subprocess.run(["ssh", host, "rm -rf -- " + shlex.quote(target)], check=True)
+    env = os.environ.copy()
+    env["COPYFILE_DISABLE"] = "1"
+    stream = "tar -C %s -cf - .git | ssh %s %s" % (
+        shlex.quote(stage), shlex.quote(host),
+        shlex.quote("tar --no-same-owner -xf - -C " + workspace))
+    done = subprocess.run(stream, shell=True, capture_output=True, text=True, env=env)
+    if done.returncode != 0:
+        raise RuntimeError("tar sync failed: " + done.stderr[-400:])
+
+
 def sync_tree(src, host, workspace):
     """Push src to host:workspace; ownership is mapped to the worker's user."""
     subprocess.run(["ssh", host, "mkdir -p " + shlex.quote(workspace)], check=True)
     has_rsync = subprocess.run(["ssh", host, "command -v rsync"],
                                capture_output=True).returncode == 0
     user_excludes = _user_excludes(src)
-    if has_rsync:
-        cmd = ["rsync", "-az", "--delete", "--stats", "--no-owner", "--no-group",
-               "-e", "ssh"]
-        for name in EXCLUDES:
-            cmd += ["--exclude", name]
-        for name in user_excludes:
-            anchored = name.startswith("/") or "/" in name
-            cmd += ["--exclude", ("/" + name.lstrip("/")) if anchored else name]
-        for name in _root_excludes(src):
-            cmd += ["--exclude", "/" + name]
-        cmd += [src.rstrip("/") + "/", "%s:%s/" % (host, workspace)]
-        done = subprocess.run(cmd, capture_output=True, text=True)
+    root_excludes = _root_excludes(src)
+    skip_git = _excluded_path(".git", root_excludes, user_excludes)
+    git_stage = None if skip_git else _materialize_worktree_gitdir(src)
+    try:
+        if has_rsync:
+            cmd = ["rsync", "-az", "--delete", "--stats", "--no-owner", "--no-group",
+                   "-e", "ssh"]
+            for name in EXCLUDES:
+                cmd += ["--exclude", name]
+            for name in user_excludes:
+                anchored = name.startswith("/") or "/" in name
+                cmd += ["--exclude", ("/" + name.lstrip("/")) if anchored else name]
+            if git_stage:
+                cmd += ["--exclude", "/.git"]
+            for name in root_excludes:
+                cmd += ["--exclude", "/" + name]
+            cmd += [src.rstrip("/") + "/", "%s:%s/" % (host, workspace)]
+            done = subprocess.run(cmd, capture_output=True, text=True)
+            if done.returncode != 0:
+                raise RuntimeError("sync failed: " + done.stderr[-400:])
+            if git_stage:
+                _sync_git_rsync(git_stage, host, workspace)
+            for line in done.stdout.splitlines():
+                if line.startswith("Total transferred file size:"):
+                    return line.split(":", 1)[1].strip()
+            return "rsync"
+        members = _sync_paths(src)
+        if git_stage:
+            members = [name for name in members
+                       if name != ".git" and not name.startswith(".git/")]
+        stream = "tar -C %s -cf - --null --no-recursion -T - | ssh %s %s" % (
+            shlex.quote(src.rstrip("/")),
+            shlex.quote(host), shlex.quote("tar --no-same-owner -xf - -C " + workspace))
+        env = os.environ.copy()
+        env["COPYFILE_DISABLE"] = "1"       # macOS tar: do not turn xattrs into ._ AppleDouble files
+        done = subprocess.run(stream, shell=True, capture_output=True, text=True, env=env,
+                              input="".join(name + "\0" for name in members))
         if done.returncode != 0:
-            raise RuntimeError("sync failed: " + done.stderr[-400:])
-        for line in done.stdout.splitlines():
-            if line.startswith("Total transferred file size:"):
-                return line.split(":", 1)[1].strip()
-        return "rsync"
-    members = _sync_paths(src)
-    stream = "tar -C %s -cf - --null --no-recursion -T - | ssh %s %s" % (
-        shlex.quote(src.rstrip("/")),
-        shlex.quote(host), shlex.quote("tar --no-same-owner -xf - -C " + workspace))
-    env = os.environ.copy()
-    env["COPYFILE_DISABLE"] = "1"       # macOS tar: do not turn xattrs into ._ AppleDouble files
-    done = subprocess.run(stream, shell=True, capture_output=True, text=True, env=env,
-                          input="".join(name + "\0" for name in members))
-    if done.returncode != 0:
-        raise RuntimeError("tar sync failed: " + done.stderr[-400:])
-    return "tar stream"
+            raise RuntimeError("tar sync failed: " + done.stderr[-400:])
+        if git_stage:
+            _sync_git_tar(git_stage, host, workspace)
+        return "tar stream"
+    finally:
+        if git_stage:
+            shutil.rmtree(git_stage, ignore_errors=True)
 
 
 def wait_job(http, job_id, timeout, interval=0.5, sleep=time.sleep,

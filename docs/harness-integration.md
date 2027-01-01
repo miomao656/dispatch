@@ -107,7 +107,7 @@ browser session (API uses Basic auth `pi:<PI_WEB_PASSWORD>` from `~/.config/pi-w
 curl -sS -u "pi:$PW" http://127.0.0.1:30141/api/mcp    # servers list: dispatch enabled/validated
 curl -sS -u "pi:$PW" -H 'Content-Type: application/json' -X POST \
   -d '{"scope":"global","name":"dispatch"}' http://127.0.0.1:30141/api/mcp/test
-# → state=connected, toolCount=11, serverInfo.version=2.7.1
+# → state=connected, toolCount=11, serverInfo.version=2.7.2
 ```
 
 After changing `~/.pi/agent/mcp.json` or skills, restart with

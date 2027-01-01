@@ -48,6 +48,9 @@ working-tree sync for large repositories.
 selected job logs (plus fast pre-checks in failure diagnosis). These are additive.
 2.7.1 serializes host-local sync clients per job with a lock and a state re-check, preventing concurrent
 `sync-agent` and inline `run`/`prepare`/`retry` rsyncs from colliding in one workspace.
+2.7.2 syncs `.git` metadata by default again (opt out with `.git` in `.dispatchignore`) and materializes a
+standalone git dir for linked worktrees, so git-aware validators work on workers; `.git` exclusion was a
+2.6.1/2.7.0 sync optimization that broke such validators.
 
 ## Not part of the compatibility promise
 
@@ -77,3 +80,4 @@ minor releases add backward-compatible behavior, and major releases may change s
 | 2.6.x | Failure hints/retry fixes, plan-aware run/preflight/prepare/init/watch/sync-agent, worker inventory/doctor checks, dashboard New job/notifications/a11y, derived-image TTL/LRU. |
 | 2.7.0 | Optional `.dispatchignore` sync/cache exclusions; faster elapsed sort and failure diagnosis. |
 | 2.7.1 | Per-job sync lock between `sync-agent` and inline run/prepare/retry clients. |
+| 2.7.2 | Sync `.git` metadata by default; materialize standalone git dirs for linked worktrees. |

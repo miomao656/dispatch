@@ -46,7 +46,7 @@ You need the hub URL and a client token. With the bootstrap wrappers, configurat
 `~/.config/dispatch/client.env`:
 
 ```bash
-./bootstrap.sh client                 # or: uv tool install "git+https://github.com/miomao656/dispatch@v2.7.1"
+./bootstrap.sh client                 # or: uv tool install "git+https://github.com/miomao656/dispatch@v2.7.2"
 dispatch doctor                       # local + hub versions match, no stale MCP bridges
 dispatch hosts                        # live workers say "ready"; stopped ones are "stale"
 dispatch run --repo ~/projects/my-app --image python:3.14-slim -- 'python3 -m pytest -q'
@@ -473,7 +473,7 @@ fails it.
   `dispatch doctor --fix` terminates stale bridge processes so the harness can respawn them.
 - After upgrading client-side code, start a fresh harness session/reload the MCP bridge so long-lived sessions
   pick up the new bridge code. The hub upgrade itself is a service restart; state lives in SQLite.
-- `GET /healthz` is unauthenticated and returns `{"ok": true, "version": "2.7.1"}`; all `/v1/*` endpoints need
+- `GET /healthz` is unauthenticated and returns `{"ok": true, "version": "2.7.2"}`; all `/v1/*` endpoints need
   the bearer token.
 
 ### Artifacts, timings and limits
@@ -566,10 +566,13 @@ Queued work (`where=remote` or a busy pinned host) becomes `pending_sync` when a
 client syncs before it runs. Result cache hits are scoped to the repo and bypassed when artifacts are requested;
 the tree hash includes staged and untracked content (including ignored untracked files that sync will copy).
 
-Sync excludes generated output, VCS metadata and secret files (`build`, `.gradle`, `.gradle-user`, `node_modules`,
-`.git`, `keystore`, `*.jks`, `local.properties`, and root-level `coverage/` unless that directory contains tracked source) but
-preserves nested source packages such as `feature/workshifts/coverage`. The tar fallback uses an explicit
-member list built with the same exclusions, so git status/diffs, rsync and tar agree.
+Sync excludes generated output and secret files (`build`, `.gradle`, `.gradle-user`, `node_modules`,
+`keystore`, `*.jks`, `local.properties`, and root-level `coverage/` unless that directory contains tracked source) but
+preserves nested source packages such as `feature/workshifts/coverage`. Git metadata (`.git`) is synced by
+default because git-aware validators and build scripts need it; for a linked worktree the client materializes
+a standalone git dir (common objects/refs plus that worktree's HEAD/index) and sends it to `workspace/.git`.
+Add `.git` to `.dispatchignore` if a repo does not need Git metadata on workers. The tar fallback uses an
+explicit member list built with the same exclusions, so git status/diffs, rsync and tar agree.
 
 Add an optional repo-root `.dispatchignore` to exclude more paths from rsync, the tar fallback, and `tree_id`
 cache hashing. Rules are one pattern per line; blank lines and `#` comments are ignored; leading/trailing

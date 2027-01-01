@@ -109,13 +109,17 @@ sequenceDiagram
 ## Sync, caches and detached waits
 
 - **Sync is client-side.** The client rsyncs (or streams a tar fallback) the working tree straight to the
-  worker's `workspace_root`; the hub never carries source. Sync excludes generated/VCS/secret paths
-  (`build`, `.gradle`, `.gradle-user`, `node_modules`, `.git`, `keystore`, `*.jks`, `local.properties`, and root-level
+  worker's `workspace_root`; the hub never carries source. Sync excludes generated/secret paths
+  (`build`, `.gradle`, `.gradle-user`, `node_modules`, `keystore`, `*.jks`, `local.properties`, and root-level
   `coverage/` unless it contains tracked source), while nested source packages such as
   `feature/workshifts/coverage` are kept. A repo-root `.dispatchignore` adds user patterns consistently to
   rsync, the tar fallback and `tree_id` (name patterns match at any depth; patterns with `/` match from the
   root; no negation or `**` recursion). `tree_id` hashes staged changes plus untracked (including ignored)
   files that sync will copy, while excluded tracked changes are ignored for cache identity.
+- **Git metadata.** `.git` is synced by default (opt out by adding `.git` to `.dispatchignore`) so validators
+  that call `git ls-files`/`git show`/`git log` work on the worker. For linked worktrees the client builds a
+  standalone temporary git dir from the common object/ref store plus the worktree's HEAD/index, and ships it
+  to `workspace/.git`; the worker checkout then has the worktree's commit and tracked-file index.
 - **One syncer per job.** Local clients (`sync-agent`, inline `run`/`prepare`/`retry`) take a host-local
   per-job lock, re-check that the job is still `pending_sync`, then sync and mark it `ready` under that
   lock. Concurrent clients wait and skip the sync if another already advanced the job.

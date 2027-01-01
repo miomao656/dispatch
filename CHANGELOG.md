@@ -4,6 +4,19 @@ All notable user-visible changes are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and releases use
 [Semantic Versioning](https://semver.org/).
 
+## [2.7.2] — 2027-01-01
+
+### Fixed
+
+- Working-tree sync includes `.git` metadata by default again. Excluding `.git` globally broke git-aware
+  validation steps on workers (for example Ptaide's `generate_native_merge_manifests.py` running
+  `git ls-files`, `git ls-tree`, `git show` and `git log`); repos that do not need Git on workers can opt out
+  with `.git` in `.dispatchignore`.
+- Linked Git worktrees now sync correctly: the client materializes a standalone temporary git dir from the
+  common object/ref store plus the worktree's own HEAD/index, then sends it to `workspace/.git` (rsync and tar
+  fallback), so the worker checkout is a real Git repository with the worktree's commit and tracked files.
+- Docs updated for 2.7.2 (93 use cases).
+
 ## [2.7.1] — 2027-01-01
 
 ### Fixed
